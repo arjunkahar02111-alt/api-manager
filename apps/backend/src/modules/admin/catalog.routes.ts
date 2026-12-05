@@ -61,6 +61,23 @@ router.post('/', async (req: AuthenticatedAdminRequest, res, next) => {
   }
 });
 
+router.post('/bulk-pricing', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const { apiIds, pricePerCall } = req.body || {};
+    const price = Math.max(0, Number(pricePerCall) || 0);
+    const filter = Array.isArray(apiIds) && apiIds.length > 0 ? { _id: { $in: apiIds } } : {};
+    const apis = await ApiCatalog.find(filter).select('_id gatewayPath').lean();
+    await ApiCatalog.updateMany(filter, { $set: { pricePerCall: price } });
+    await safeRedisDel('gateway:catalog');
+    for (const a of apis) {
+      if (a.gatewayPath) await safeRedisDel(`gateway:api:${a.gatewayPath}`);
+    }
+    return sendSuccess(res, { updated: apis.length, pricePerCall: price }, `Updated ${apis.length} APIs to ${price > 0 ? `₹${price}/hit` : 'FREE'}`);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:id', async (req, res, next) => {
   try {
     const api = await CatalogService.getApiById(req.params.id as string);

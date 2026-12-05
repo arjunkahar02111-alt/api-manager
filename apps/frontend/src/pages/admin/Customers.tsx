@@ -465,6 +465,16 @@ export const AdminCustomers: React.FC = () => {
 
         <div className="flex items-center gap-3">
           <button
+            onClick={async () => {
+              if (!window.confirm('Convert ALL clients to PAID (Hybrid pay-per-hit for paid APIs)?')) return;
+              await apiRequest('/api/v1/admin/customers/bulk-billing-mode', { method: 'POST', body: JSON.stringify({ billingMode: 'hybrid' }) }, 'admin');
+              fetchCustomers();
+            }}
+            className="bg-[#100D17] border-2 border-[#A020F0] hover:bg-[#A020F0] text-white font-mono px-4 py-2.5 text-xs uppercase font-bold tracking-wider transition-colors rounded-none"
+          >
+            [ ₹ ALL FREE → PAID ]
+          </button>
+          <button
             onClick={handleExportCsv}
             className="bg-[#121212] border-2 border-[#262626] hover:border-white text-[#A3A3A3] hover:text-white font-mono px-4 py-2.5 text-xs uppercase tracking-wider transition-colors rounded-none flex items-center gap-2"
             title="Export all client records to CSV"
@@ -513,6 +523,24 @@ export const AdminCustomers: React.FC = () => {
               className="px-3 py-1.5 bg-[#121212] border border-white text-white hover:bg-white hover:text-black text-xs uppercase font-bold transition-colors rounded-none"
             >
               [ BULK RENEW (+30d) ]
+            </button>
+            <button
+              onClick={async () => {
+                await apiRequest('/api/v1/admin/customers/bulk-billing-mode', { method: 'POST', body: JSON.stringify({ customerIds: selectedIds, billingMode: 'hybrid' }) }, 'admin');
+                fetchCustomers();
+              }}
+              className="px-3 py-1.5 bg-[#100D17] border border-[#A020F0] text-[#C77DFF] hover:bg-[#A020F0] hover:text-white text-xs uppercase font-bold transition-colors rounded-none"
+            >
+              [ MAKE PAID ]
+            </button>
+            <button
+              onClick={async () => {
+                await apiRequest('/api/v1/admin/customers/bulk-billing-mode', { method: 'POST', body: JSON.stringify({ customerIds: selectedIds, billingMode: 'quota' }) }, 'admin');
+                fetchCustomers();
+              }}
+              className="px-3 py-1.5 bg-[#121212] border border-[#333333] text-gray-300 hover:border-white text-xs uppercase font-bold transition-colors rounded-none"
+            >
+              [ MAKE FREE ]
             </button>
           </div>
         </div>
@@ -647,9 +675,63 @@ export const AdminCustomers: React.FC = () => {
                         </div>
                       </td>
                       <td className="px-6 py-4">
-                        <span className="font-bold text-white text-xs">
-                          {c.price > 0 ? `${c.currency || 'USD'} ${c.price}` : 'FREE'}
-                        </span>
+                        <div className="font-bold text-white text-xs">
+                          {c.billingMode === 'wallet' || c.billingMode === 'hybrid'
+                            ? `${c.currency || 'INR'} ${c.walletBalance ?? 0} (${c.billingMode.toUpperCase()})`
+                            : c.price > 0
+                              ? `${c.currency || 'INR'} ${c.price}`
+                              : 'FREE (QUOTA)'}
+                        </div>
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextMode = c.billingMode === 'quota' || !c.billingMode ? 'hybrid' : 'quota';
+                              await apiRequest(`/api/v1/admin/customers/${c._id}`, { method: 'PATCH', body: JSON.stringify({ billingMode: nextMode }) }, 'admin');
+                              fetchCustomers();
+                            }}
+                            className="px-1.5 py-0.5 text-[9px] font-bold uppercase border border-[#A020F0]/60 text-[#C77DFF] hover:bg-[#A020F0] hover:text-white"
+                          >
+                            {c.billingMode === 'wallet' || c.billingMode === 'hybrid' ? 'Make Free' : 'Make Paid'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const amtStr = window.prompt(`Credit INR wallet for ${c.username}:`, '500');
+                              if (!amtStr) return;
+                              const amt = Number(amtStr);
+                              if (isNaN(amt) || amt <= 0) return;
+                              await apiRequest(`/api/v1/admin/billing/customers/${c._id}/wallet`, {
+                                method: 'POST',
+                                body: JSON.stringify({ amount: amt, type: 'credit', description: 'Admin quick credit' }),
+                              }, 'admin');
+                              fetchCustomers();
+                            }}
+                            className="px-1.5 py-0.5 text-[9px] font-bold uppercase border border-emerald-500/50 text-emerald-300 hover:bg-emerald-600 hover:text-white"
+                          >
+                            +₹ Credit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const amtStr = window.prompt(`Generate Razorpay.me payment link (INR) for ${c.username}:`, '500');
+                              if (!amtStr) return;
+                              const amt = Number(amtStr);
+                              if (isNaN(amt) || amt <= 0) return;
+                              const r = await apiRequest('/api/v1/admin/billing/orders', {
+                                method: 'POST',
+                                body: JSON.stringify({ customerId: c._id, customerUsername: c.username, amount: amt, currency: 'INR', purpose: 'wallet_topup' }),
+                              }, 'admin');
+                              if (r.success && r.data?.paymentLinkUrl) {
+                                navigator.clipboard?.writeText(r.data.paymentLinkUrl).catch(() => {});
+                                alert(`Payment Link (copied!):\n${r.data.paymentLinkUrl}\nOrder ID: ${r.data.orderId}`);
+                              }
+                            }}
+                            className="px-1.5 py-0.5 text-[9px] font-bold uppercase border border-amber-500/50 text-amber-300 hover:bg-amber-600 hover:text-white"
+                          >
+                            Pay Link
+                          </button>
+                        </div>
                       </td>
                       <td className="px-6 py-4">
                         <Badge variant={isExpired ? 'danger' : isSuspended ? 'warning' : 'success'}>

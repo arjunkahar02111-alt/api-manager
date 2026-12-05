@@ -164,6 +164,34 @@ router.post('/bulk-renew', async (req: AuthenticatedAdminRequest, res, next) => 
   }
 });
 
+router.post('/bulk-billing-mode', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const { customerIds, billingMode, initialWalletBalance } = req.body || {};
+    if (!['quota', 'wallet', 'hybrid'].includes(billingMode)) {
+      return res.status(400).json({ success: false, message: 'Valid billingMode (quota|wallet|hybrid) required' });
+    }
+    const filter: Record<string, any> = { status: { $ne: 'deleted' } };
+    if (Array.isArray(customerIds) && customerIds.length > 0) {
+      filter._id = { $in: customerIds };
+    }
+    if (req.admin?.role === 'reseller') {
+      filter.resellerId = req.admin.id;
+    }
+    const updateOps: Record<string, any> = { $set: { billingMode } };
+    if (typeof initialWalletBalance === 'number' && initialWalletBalance > 0) {
+      updateOps.$inc = { walletBalance: initialWalletBalance };
+    }
+    const result = await Customer.updateMany(filter, updateOps);
+    const keys = await ApiKey.find({ status: 'active' }).select('keyHash').lean();
+    for (const k of keys) {
+      await safeRedisDel(`auth:key:${k.keyHash}`);
+    }
+    return sendSuccess(res, { affected: result.modifiedCount }, `Updated ${result.modifiedCount} clients to ${billingMode} mode`);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/:id', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const id = req.params.id as string;

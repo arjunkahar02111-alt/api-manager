@@ -736,7 +736,7 @@ export class ProxyEngine {
       urlObj.searchParams.set('term', clientSearchVal);
       urlObj.searchParams.set('query', clientSearchVal);
       const routeHint = `${route.name || ''} ${route.slug || ''} ${route.gatewayPath || ''} ${upstreamText}`.toLowerCase();
-      if (/(vehicle|v2n|challan|fastag|vnum|\brc\b|rc_|_rc)/i.test(routeHint) || upstreamText.includes('vnum')) {
+      if (/(vehicle|v2n|challan|fastag|vnum|vahan|parivahan|rto|car|bike|\brc\b|rc_|_rc|rc-)/i.test(routeHint) || upstreamText.includes('vnum')) {
         urlObj.searchParams.set('vnum', clientSearchVal);
       }
     }

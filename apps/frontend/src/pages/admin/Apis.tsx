@@ -201,6 +201,18 @@ export const AdminApis: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2">
           <button
+            onClick={async () => {
+              const val = window.prompt('Set Price Per Successful Hit (INR) for ALL APIs (0 = FREE):', '2');
+              if (val === null) return;
+              const price = Math.max(0, Number(val) || 0);
+              await apiRequest('/api/v1/admin/apis/bulk-pricing', { method: 'POST', body: JSON.stringify({ pricePerCall: price }) }, 'admin');
+              fetchApis();
+            }}
+            className="px-3 py-2 bg-[#100D17] border-2 border-[#A020F0] hover:bg-[#A020F0] text-white text-xs font-bold uppercase tracking-wider transition-colors font-mono rounded-none"
+          >
+            [ ₹ BULK PAID / FREE ]
+          </button>
+          <button
             onClick={() => setShowImporterModal(true)}
             className="px-4 py-2 bg-[#EF4444] border-2 border-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-bold uppercase tracking-widest transition-colors font-mono flex items-center gap-2 rounded-none"
           >
@@ -477,17 +489,28 @@ export const AdminApis: React.FC = () => {
                         )}
                       </td>
                       <td className="px-6 py-4">
-                        <Badge
-                          variant={
-                            api.status === 'active'
-                              ? 'success'
-                              : api.status === 'maintenance'
-                              ? 'warning'
-                              : 'danger'
-                          }
-                        >
-                          {api.status}
-                        </Badge>
+                        <div className="flex flex-col gap-1">
+                          <Badge
+                            variant={
+                              api.status === 'active'
+                                ? 'success'
+                                : api.status === 'maintenance'
+                                ? 'warning'
+                                : 'danger'
+                            }
+                          >
+                            {api.status}
+                          </Badge>
+                          <span
+                            className={`text-[10px] font-mono font-bold px-1.5 py-0.5 w-fit border ${
+                              (api.pricePerCall || 0) > 0
+                                ? 'bg-amber-950/40 border-amber-500/40 text-amber-300'
+                                : 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                            }`}
+                          >
+                            {(api.pricePerCall || 0) > 0 ? `PAID ₹${api.pricePerCall}/hit` : 'FREE'}
+                          </span>
+                        </div>
                       </td>
                       <td className="px-6 py-4 text-right">
                         <div className="flex items-center justify-end gap-2">
@@ -498,6 +521,27 @@ export const AdminApis: React.FC = () => {
                           >
                             <Package className="w-3 h-3 text-cyan-400" />
                             Package
+                          </button>
+                          <button
+                            onClick={async () => {
+                              const current = Number(api.pricePerCall || 0);
+                              const entered = window.prompt(
+                                `Set price per hit (INR) for ${api.name} (enter 0 to make FREE):`,
+                                current > 0 ? '0' : '2'
+                              );
+                              if (entered === null) return;
+                              const price = Math.max(0, Number(entered) || 0);
+                              await apiRequest(
+                                `/api/v1/admin/apis/${api._id}`,
+                                { method: 'PATCH', body: JSON.stringify({ pricePerCall: price }) },
+                                'admin'
+                              );
+                              fetchApis();
+                            }}
+                            title="Toggle Paid (₹/hit) or Free"
+                            className="px-2.5 py-1 bg-[#100D17] border border-amber-500/40 hover:border-amber-400 text-amber-300 text-[11px] font-bold uppercase tracking-wider rounded-none"
+                          >
+                            {(api.pricePerCall || 0) > 0 ? 'Make Free' : 'Make Paid'}
                           </button>
                           <button
                             onClick={() => setSelectedResilienceApi(api)}
