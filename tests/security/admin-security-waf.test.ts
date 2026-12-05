@@ -430,4 +430,42 @@ describe('Admin Security, Session Protection & WAF Engine Suite', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.name).toBe('DEV ARJUN');
   });
+
+  it('18. Admin login should return 400 VALIDATION_ERROR on empty/invalid payload instead of 500', async () => {
+    const res = await request(app).post('/api/v1/admin/auth/login').send({});
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('19. Admin login should degrade gracefully and not 500 when Redis operations fail', async () => {
+    const { getRedisClient } = await import('../../apps/backend/src/services/redis.service.js');
+    const redis = getRedisClient();
+    const getSpy = vi.spyOn(redis, 'get').mockRejectedValue(new Error('Connection is closed.'));
+    const setSpy = vi.spyOn(redis, 'set').mockRejectedValue(new Error('Connection is closed.'));
+    const delSpy = vi.spyOn(redis, 'del').mockRejectedValue(new Error('Connection is closed.'));
+
+    try {
+      const badRes = await request(app)
+        .post('/api/v1/admin/auth/login')
+        .send({ username: 'nonexistent_user', password: 'wrongpassword' });
+
+      expect(badRes.status).toBe(401);
+      expect(badRes.body.success).toBe(false);
+      expect(badRes.body.error.code).toBe('INVALID_CREDENTIALS');
+
+      const okRes = await request(app)
+        .post('/api/v1/admin/auth/login')
+        .send({ username: 'admin', password: 'AdminStrongSecurePassword2026!' });
+
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.success).toBe(true);
+      expect(okRes.body.data.accessToken).toBeDefined();
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+      delSpy.mockRestore();
+    }
+  });
 });

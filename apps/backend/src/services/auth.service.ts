@@ -14,7 +14,7 @@ import { config } from '../config/index.js';
 import { logAdminAction } from './audit.service.js';
 import { SecurityService, normalizeIp } from './security.service.js';
 import { TotpService } from './totp.service.js';
-import { getRedisClient } from './redis.service.js';
+import { safeRedisGet, safeRedisSet, safeRedisDel } from './redis.service.js';
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
@@ -44,11 +44,10 @@ export class AuthService {
     totpCode?: string
   ) {
     const normIp = normalizeIp(sourceIp);
-    const redis = getRedisClient();
 
     // 1. Abuse & Rate-Limiting: Check failed attempts for this source IP
     const ipFailuresKey = `login:failed:ip:${normIp}`;
-    const rawIpFailures = await redis.get(ipFailuresKey);
+    const rawIpFailures = await safeRedisGet(ipFailuresKey);
     const ipFailures = rawIpFailures ? parseInt(rawIpFailures, 10) : 0;
 
     if (ipFailures >= 10) {
@@ -66,7 +65,7 @@ export class AuthService {
 
     const admin = await Administrator.findOne({ username: username.toLowerCase().trim() });
     if (!admin) {
-      await redis.set(ipFailuresKey, (ipFailures + 1).toString(), 'EX', 900);
+      await safeRedisSet(ipFailuresKey, (ipFailures + 1).toString(), 900);
       throw new UnauthorizedError('Invalid administrator clearance credentials', 'INVALID_CREDENTIALS');
     }
 
@@ -91,7 +90,7 @@ export class AuthService {
         admin.lockoutUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
       }
       await admin.save();
-      await redis.set(ipFailuresKey, (ipFailures + 1).toString(), 'EX', 900);
+      await safeRedisSet(ipFailuresKey, (ipFailures + 1).toString(), 900);
 
       await logAdminAction({
         administratorId: admin._id.toString(),
@@ -135,7 +134,7 @@ export class AuthService {
       if (!isValidMfa) {
         admin.failedLoginAttempts = (admin.failedLoginAttempts || 0) + 1;
         await admin.save();
-        await redis.set(ipFailuresKey, (ipFailures + 1).toString(), 'EX', 900);
+        await safeRedisSet(ipFailuresKey, (ipFailures + 1).toString(), 900);
 
         await logAdminAction({
           administratorId: admin._id.toString(),
@@ -161,7 +160,7 @@ export class AuthService {
     admin.currentLoginIp = normIp;
     admin.currentLoginUserAgent = userAgent;
     await admin.save();
-    await redis.del(ipFailuresKey);
+    await safeRedisDel(ipFailuresKey);
 
     // 7. Issue rotated session ID with device tracking & Redis/MongoDB persistence
     const sessionId = await SecurityService.issueSession(admin._id.toString(), 'admin', normIp, userAgent);

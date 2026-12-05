@@ -38,6 +38,36 @@ export function getRedisClient(): Redis {
   return redisClient;
 }
 
+export async function safeRedisGet(key: string): Promise<string | null> {
+  try {
+    return await getRedisClient().get(key);
+  } catch (err: any) {
+    console.warn(`[Redis] GET failed for key "${key}":`, err?.message || err);
+    return null;
+  }
+}
+
+export async function safeRedisSet(key: string, value: string, ttlSeconds?: number): Promise<void> {
+  try {
+    const client = getRedisClient();
+    if (ttlSeconds && ttlSeconds > 0) {
+      await client.set(key, value, 'EX', ttlSeconds);
+    } else {
+      await client.set(key, value);
+    }
+  } catch (err: any) {
+    console.warn(`[Redis] SET failed for key "${key}":`, err?.message || err);
+  }
+}
+
+export async function safeRedisDel(key: string): Promise<void> {
+  try {
+    await getRedisClient().del(key);
+  } catch (err: any) {
+    console.warn(`[Redis] DEL failed for key "${key}":`, err?.message || err);
+  }
+}
+
 export async function closeRedis(): Promise<void> {
   if (redisClient) {
     try {

@@ -6,9 +6,19 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
   const requestId = (req.headers['x-request-id'] as string) || undefined;
 
   // Transform Zod validation errors into HTTP 400 ValidationError
-  if (err instanceof ZodError) {
-    const message = err.errors.map((e) => `${e.path.join('.')}: ${e.message}`).join('; ');
-    const valError = new ValidationError(message, err.format());
+  // Note: Check name === 'ZodError' as well as instanceof to handle CJS/ESM dual-package Zod instances
+  if (err instanceof ZodError || (err as any)?.name === 'ZodError') {
+    const zodErr = err as any;
+    const issues = Array.isArray(zodErr.errors)
+      ? zodErr.errors
+      : Array.isArray(zodErr.issues)
+        ? zodErr.issues
+        : [];
+    const message =
+      issues.map((e: any) => `${Array.isArray(e.path) ? e.path.join('.') : ''}: ${e.message}`).join('; ') ||
+      'Validation failed';
+    const details = typeof zodErr.format === 'function' ? zodErr.format() : issues;
+    const valError = new ValidationError(message, details);
     return sendError(res, valError, requestId);
   }
 

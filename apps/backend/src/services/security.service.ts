@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Customer, ApiKey, Administrator, SecurityIncident, IpBlacklist, UserSession } from '../database/models/index.js';
-import { getRedisClient } from './redis.service.js';
+import { safeRedisGet, safeRedisSet, safeRedisDel } from './redis.service.js';
 import { RealtimeService } from './realtime.service.js';
 import type { SecurityIncidentType, SecuritySeverity } from '@arjun/types';
 
@@ -86,10 +86,9 @@ export class SecurityService {
    */
   static async isIpBlacklisted(rawIp: string): Promise<{ blacklisted: boolean; reason?: string }> {
     const ip = normalizeIp(rawIp);
-    const redis = getRedisClient();
 
     // 1. Redis Cache
-    const cached = await redis.get(`blacklist:ip:${ip}`);
+    const cached = await safeRedisGet(`blacklist:ip:${ip}`);
     if (cached) {
       return { blacklisted: true, reason: cached };
     }
@@ -112,7 +111,7 @@ export class SecurityService {
       ? Math.max(1, Math.floor((record.expiresAt.getTime() - Date.now()) / 1000))
       : 86400 * 30; // 30 days for permanent ban
 
-    await redis.set(`blacklist:ip:${ip}`, record.reason, 'EX', ttlSeconds);
+    await safeRedisSet(`blacklist:ip:${ip}`, record.reason, ttlSeconds);
     return { blacklisted: true, reason: record.reason };
   }
 
@@ -121,7 +120,6 @@ export class SecurityService {
    */
   static async blacklistIp(ip: string, reason: string, blockedBy = 'SYSTEM_AUTO_BAN', expiresInHours?: number) {
     const normIp = normalizeIp(ip);
-    const redis = getRedisClient();
     const expiresAt = expiresInHours ? new Date(Date.now() + expiresInHours * 3600 * 1000) : undefined;
 
     const record = await IpBlacklist.findOneAndUpdate(
@@ -138,7 +136,7 @@ export class SecurityService {
     );
 
     const ttlSeconds = expiresInHours ? expiresInHours * 3600 : 86400 * 30;
-    await redis.set(`blacklist:ip:${normIp}`, reason, 'EX', ttlSeconds);
+    await safeRedisSet(`blacklist:ip:${normIp}`, reason, ttlSeconds);
 
     RealtimeService.broadcast('ip_blacklisted', {
       ip: normIp,
@@ -155,10 +153,9 @@ export class SecurityService {
    */
   static async unblacklistIp(ip: string) {
     const normIp = normalizeIp(ip);
-    const redis = getRedisClient();
 
     await IpBlacklist.updateMany({ ip: normIp }, { isActive: false });
-    await redis.del(`blacklist:ip:${normIp}`);
+    await safeRedisDel(`blacklist:ip:${normIp}`);
 
     RealtimeService.broadcast('ip_unbanned', { ip: normIp });
   }
@@ -193,12 +190,11 @@ export class SecurityService {
     await customer.save();
 
     // Clear Redis caches for this customer and keys
-    const redis = getRedisClient();
     const activeKeys = await ApiKey.find({ customerId: customer._id });
     for (const k of activeKeys) {
-      await redis.del(`auth:key:${k.keyHash}`);
-      await redis.del(`key:bound_ip:${k.keyHash}`);
-      await redis.del(`key:ips:${k.keyHash}`);
+      await safeRedisDel(`auth:key:${k.keyHash}`);
+      await safeRedisDel(`key:bound_ip:${k.keyHash}`);
+      await safeRedisDel(`key:ips:${k.keyHash}`);
     }
 
     RealtimeService.broadcast('customer_updated', {
@@ -221,7 +217,6 @@ export class SecurityService {
     userAgent = 'Unknown'
   ): Promise<string> {
     const sessionId = crypto.randomUUID();
-    const redis = getRedisClient();
     const redisKey = `session:active:${role}:${userId}`;
     const sessionDataKey = `session:data:${sessionId}`;
     const normIp = normalizeIp(ipAddress);
@@ -258,8 +253,8 @@ export class SecurityService {
       lastActivityAt: Date.now(),
       isActive: true,
     });
-    await redis.set(sessionDataKey, sessionPayload, 'EX', 24 * 3600);
-    await redis.set(redisKey, sessionId, 'EX', 24 * 3600);
+    await safeRedisSet(sessionDataKey, sessionPayload, 24 * 3600);
+    await safeRedisSet(redisKey, sessionId, 24 * 3600);
 
     // 3. Update database model
     if (role === 'admin') {
@@ -291,17 +286,15 @@ export class SecurityService {
       return false;
     }
 
-    const redis = getRedisClient();
-
     // Strict Superseding Session Check: If another session was established, terminate older session
     const activeSessionKey = `session:active:${role}:${userId}`;
-    const activeSessionId = await redis.get(activeSessionKey);
+    const activeSessionId = await safeRedisGet(activeSessionKey);
     if (activeSessionId && activeSessionId !== tokenSessionId) {
       return false;
     }
 
     const sessionDataKey = `session:data:${tokenSessionId}`;
-    const cachedSessionRaw = await redis.get(sessionDataKey);
+    const cachedSessionRaw = await safeRedisGet(sessionDataKey);
 
     const IDLE_TIMEOUT_MS = 2 * 3600 * 1000; // 2 hours idle timeout
     const now = Date.now();
@@ -328,7 +321,7 @@ export class SecurityService {
         // Throttled update of lastActivityAt (every 60s)
         if (now - cached.lastActivityAt > 60000) {
           cached.lastActivityAt = now;
-          await redis.set(sessionDataKey, JSON.stringify(cached), 'EX', 24 * 3600);
+          await safeRedisSet(sessionDataKey, JSON.stringify(cached), 24 * 3600);
           UserSession.updateOne({ sessionId: tokenSessionId }, { lastActivityAt: new Date() }).exec();
         }
 
@@ -364,7 +357,7 @@ export class SecurityService {
         lastActivityAt: now,
         isActive: true,
       });
-      await redis.set(sessionDataKey, sessionPayload, 'EX', 24 * 3600);
+      await safeRedisSet(sessionDataKey, sessionPayload, 24 * 3600);
       return true;
     }
 
@@ -413,21 +406,20 @@ export class SecurityService {
    * Revokes an individual session immediately on both Redis and MongoDB
    */
   static async revokeSession(sessionId: string, userId: string, role: 'admin' | 'customer') {
-    const redis = getRedisClient();
-    await redis.del(`session:data:${sessionId}`);
+    await safeRedisDel(`session:data:${sessionId}`);
     await UserSession.updateOne({ sessionId, userId }, { isActive: false });
 
     if (role === 'admin') {
       await Administrator.updateOne({ _id: userId, activeSessionId: sessionId }, { activeSessionId: null });
-      const currentActive = await redis.get(`session:active:${role}:${userId}`);
+      const currentActive = await safeRedisGet(`session:active:${role}:${userId}`);
       if (currentActive === sessionId) {
-        await redis.del(`session:active:${role}:${userId}`);
+        await safeRedisDel(`session:active:${role}:${userId}`);
       }
     } else {
       await Customer.updateOne({ _id: userId, activeSessionId: sessionId }, { activeSessionId: null });
-      const currentActive = await redis.get(`session:active:${role}:${userId}`);
+      const currentActive = await safeRedisGet(`session:active:${role}:${userId}`);
       if (currentActive === sessionId) {
-        await redis.del(`session:active:${role}:${userId}`);
+        await safeRedisDel(`session:active:${role}:${userId}`);
       }
     }
   }
@@ -436,7 +428,6 @@ export class SecurityService {
    * Revokes all active sessions for a user (or all except current session)
    */
   static async revokeAllSessions(userId: string, role: 'admin' | 'customer', exceptSessionId?: string) {
-    const redis = getRedisClient();
     const query: any = { userId, role, isActive: true };
     if (exceptSessionId) {
       query.sessionId = { $ne: exceptSessionId };
@@ -444,13 +435,13 @@ export class SecurityService {
 
     const sessions = await UserSession.find(query).select('sessionId').lean();
     for (const s of sessions) {
-      await redis.del(`session:data:${s.sessionId}`);
+      await safeRedisDel(`session:data:${s.sessionId}`);
     }
 
     await UserSession.updateMany(query, { isActive: false });
 
     if (!exceptSessionId) {
-      await redis.del(`session:active:${role}:${userId}`);
+      await safeRedisDel(`session:active:${role}:${userId}`);
       if (role === 'admin') {
         await Administrator.updateOne({ _id: userId }, { activeSessionId: null });
       } else {
