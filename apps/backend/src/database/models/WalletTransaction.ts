@@ -17,7 +17,10 @@ const WalletTransactionSchema = new Schema<WalletTransactionDocument>(
     currency: { type: String, default: 'INR' },
     description: { type: String, required: true },
     referenceId: { type: String, index: true },
+    apiId: { type: String },
     apiSlug: { type: String },
+    costPerHit: { type: Number },
+    creditsGranted: { type: Number },
     createdBy: { type: String, required: true },
   },
   { timestamps: true }

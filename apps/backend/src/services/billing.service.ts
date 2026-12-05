@@ -3,6 +3,7 @@ import { request } from 'undici';
 import {
   Customer,
   ApiKey,
+  ApiCatalog,
   WalletTransaction,
   PaymentOrder,
 } from '../database/models/index.js';
@@ -27,11 +28,31 @@ export class BillingService {
     description: string;
     createdBy: string;
     referenceId?: string;
+    apiId?: string;
+    costPerHit?: number;
+    enablePaidMode?: boolean;
   }) {
     const customer = await Customer.findById(params.customerId);
     if (!customer || customer.status === 'deleted') {
       throw new NotFoundError('Customer not found');
     }
+
+    let apiSlug: string | undefined;
+    let resolvedCost = params.costPerHit && params.costPerHit > 0 ? params.costPerHit : undefined;
+    if (params.apiId) {
+      const apiDoc = await ApiCatalog.findById(params.apiId).lean();
+      if (apiDoc) {
+        apiSlug = apiDoc.slug;
+        if (!resolvedCost && apiDoc.pricePerCall && apiDoc.pricePerCall > 0) {
+          resolvedCost = apiDoc.pricePerCall;
+        }
+      }
+    }
+
+    const creditsGranted =
+      params.type !== 'debit' && resolvedCost && resolvedCost > 0
+        ? Math.floor(Math.abs(params.amount) / resolvedCost)
+        : undefined;
 
     const delta = params.type === 'debit' ? -Math.abs(params.amount) : Math.abs(params.amount);
     const currentBal = Number(customer.walletBalance || 0);
@@ -41,8 +62,16 @@ export class BillingService {
     }
 
     customer.walletBalance = nextBal;
+    if (params.type !== 'debit' && params.enablePaidMode !== false && (!customer.billingMode || customer.billingMode === 'quota')) {
+      customer.billingMode = 'hybrid';
+    }
     await customer.save();
     await this.invalidateCustomerKeyCache(customer._id.toString());
+
+    const enrichedDesc =
+      creditsGranted !== undefined && resolvedCost
+        ? `${params.description} (${creditsGranted} credits @ ${customer.currency || 'INR'} ${resolvedCost}/hit${apiSlug ? ` for ${apiSlug}` : ''})`
+        : params.description;
 
     const tx = await WalletTransaction.create({
       customerId: customer._id.toString(),
@@ -50,8 +79,12 @@ export class BillingService {
       amount: Math.abs(params.amount),
       balanceAfter: nextBal,
       currency: customer.currency || 'INR',
-      description: params.description,
+      description: enrichedDesc,
       referenceId: params.referenceId,
+      apiId: params.apiId,
+      apiSlug,
+      costPerHit: resolvedCost,
+      creditsGranted,
       createdBy: params.createdBy,
     });
 
@@ -61,7 +94,7 @@ export class BillingService {
       walletBalance: nextBal,
     });
 
-    return { customer, transaction: tx };
+    return { customer, transaction: tx, creditsGranted, costPerHit: resolvedCost, apiSlug };
   }
 
   static async listTransactions(customerId?: string, limit = 50) {
@@ -151,8 +184,14 @@ export class BillingService {
     return order;
   }
 
-  private static async fulfillPaidOrder(order: any, sourceLabel: string, providerPaymentId?: string) {
+  private static async fulfillPaidOrder(
+    order: any,
+    sourceLabel: string,
+    providerPaymentId?: string,
+    calcOpts?: { apiId?: string; costPerHit?: number }
+  ) {
     let provisionedKey: string | undefined;
+    let creditsGranted: number | undefined;
     const targetCustomerId = order.customerId;
 
     if (order.purpose === 'new_key_provision' && !targetCustomerId) {
@@ -183,6 +222,22 @@ export class BillingService {
       order.customerId = created._id.toString();
       await order.save();
       provisionedKey = rawKey;
+      if (calcOpts?.costPerHit && calcOpts.costPerHit > 0) {
+        creditsGranted = Math.floor(order.amount / calcOpts.costPerHit);
+      }
+      await WalletTransaction.create({
+        customerId: created._id.toString(),
+        type: 'razorpay_topup',
+        amount: order.amount,
+        balanceAfter: order.amount,
+        currency: order.currency,
+        description: `Initial balance from ${order.orderId}${creditsGranted ? ` (${creditsGranted} credits)` : ''}`,
+        referenceId: providerPaymentId || order.orderId,
+        apiId: calcOpts?.apiId,
+        costPerHit: calcOpts?.costPerHit,
+        creditsGranted,
+        createdBy: sourceLabel,
+      });
     } else if (targetCustomerId) {
       if (order.purpose === 'plan_renewal') {
         const cust = await Customer.findById(targetCustomerId);
@@ -194,14 +249,17 @@ export class BillingService {
           await this.invalidateCustomerKeyCache(cust._id.toString());
         }
       } else {
-        await this.adjustWallet({
+        const adj = await this.adjustWallet({
           customerId: targetCustomerId,
           amount: order.amount,
           type: sourceLabel.includes('razorpay') ? 'razorpay_topup' : 'webhook_topup',
           description: `Payment (${order.orderId}) via ${sourceLabel}`,
           createdBy: sourceLabel,
           referenceId: providerPaymentId || order.orderId,
+          apiId: calcOpts?.apiId || order.metadata?.apiId,
+          costPerHit: calcOpts?.costPerHit || order.metadata?.costPerHit,
         });
+        creditsGranted = adj.creditsGranted;
       }
     }
 
@@ -213,10 +271,16 @@ export class BillingService {
       metadata: { orderId: order.orderId, customerId: order.customerId },
     }).catch(() => {});
 
-    return { order, provisionedKey };
+    return { order, provisionedKey, creditsGranted };
   }
 
-  static async markOrderPaid(orderId: string, approvedBy: string, referenceId?: string, overrideAmount?: number) {
+  static async markOrderPaid(
+    orderId: string,
+    approvedBy: string,
+    referenceId?: string,
+    overrideAmount?: number,
+    calcOpts?: { apiId?: string; costPerHit?: number }
+  ) {
     const order = await PaymentOrder.findOne({ orderId });
     if (!order) throw new NotFoundError(`Payment order ${orderId} not found`);
     if (order.status === 'paid') return { alreadyProcessed: true, order };
@@ -227,9 +291,12 @@ export class BillingService {
     order.status = 'paid';
     order.paidAt = new Date();
     if (referenceId) order.providerPaymentId = referenceId;
+    if (calcOpts?.apiId || calcOpts?.costPerHit) {
+      order.metadata = { ...(order.metadata || {}), ...calcOpts };
+    }
     await order.save();
 
-    const fulfilled = await this.fulfillPaidOrder(order, `admin:${approvedBy}`, referenceId);
+    const fulfilled = await this.fulfillPaidOrder(order, `admin:${approvedBy}`, referenceId, calcOpts);
     return { alreadyProcessed: false, ...fulfilled };
   }
 

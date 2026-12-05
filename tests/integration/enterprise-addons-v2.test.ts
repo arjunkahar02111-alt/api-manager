@@ -139,6 +139,23 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       .set('Authorization', `Bearer ${adminToken}`);
     expect(markPaidRes.status).toBe(200);
     expect(markPaidRes.body.data.order.status).toBe('paid');
+
+    // Per-hit credit calculator: 100 INR / 5 INR per hit = 20 hits + auto-hybrid mode
+    const calcCreditRes = await request(app)
+      .post(`/api/v1/admin/billing/customers/${customerId}/wallet`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        amount: 100,
+        type: 'credit',
+        description: 'Per-hit calculator credit',
+        costPerHit: 5,
+        enablePaidMode: true,
+      });
+    expect(calcCreditRes.status).toBe(200);
+    expect(calcCreditRes.body.data.creditsGranted).toBe(20);
+    expect(calcCreditRes.body.data.transaction.creditsGranted).toBe(20);
+    expect(calcCreditRes.body.data.transaction.costPerHit).toBe(5);
+    expect(calcCreditRes.body.data.customer.billingMode).toBe('hybrid');
   });
 
   it('4. Public GET /api/v1/status should return sanitized operational status without auth', async () => {
@@ -198,6 +215,7 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
   it('6. TelegramBotService should link client accounts and serve /status and admin /health', async () => {
     await SettingsService.setSecret('telegram_admin_chat_id', '999000111', 'Test Admin Chat', 'test');
     const sendSpy = vi.spyOn(TelegramBotService, 'sendMessage').mockResolvedValue(true);
+    const ansSpy = vi.spyOn(TelegramBotService, 'answerCallback').mockResolvedValue();
 
     try {
       const linkResult = await TelegramBotService.processUpdate({
@@ -234,8 +252,44 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
         message: { chat: { id: 999000111 }, text: `/approve ${ordId} 750` },
       });
       expect(approveRes.reply).toContain('INR 750');
+
+      // Interactive callback buttons: menu:buy -> buy:100 -> menu:apis -> admin:pending -> approve_order:<id>
+      const menuBuyRes = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_1', from: { id: 5551234, username: 'addon_v2_client' }, message: { chat: { id: 5551234 } }, data: 'menu:buy' },
+      });
+      expect(menuBuyRes.handled).toBe(true);
+      expect(menuBuyRes.reply).toContain('PURCHASE REAL API CREDITS');
+
+      const buy100Res = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_2', from: { id: 5551234, username: 'addon_v2_client' }, message: { chat: { id: 5551234 } }, data: 'buy:100' },
+      });
+      expect(buy100Res.handled).toBe(true);
+      expect(buy100Res.reply).toContain('https://razorpay.me/@arjunkahar');
+      const cbOrdMatch = buy100Res.reply!.match(/ord_[a-f0-9]+/);
+      expect(cbOrdMatch).not.toBeNull();
+      const cbOrdId = cbOrdMatch![0];
+
+      const apisRes = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_3', from: { id: 5551234 }, message: { chat: { id: 5551234 } }, data: 'menu:apis' },
+      });
+      expect(apisRes.handled).toBe(true);
+      expect(apisRes.reply).toContain('LIVE API CATALOG');
+
+      const pendingRes = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_4', from: { id: 999000111 }, message: { chat: { id: 999000111 } }, data: 'admin:pending' },
+      });
+      expect(pendingRes.handled).toBe(true);
+      expect(pendingRes.reply).toContain(cbOrdId);
+
+      const cbApproveRes = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_5', from: { id: 999000111 }, message: { chat: { id: 999000111 } }, data: `approve_order:${cbOrdId}` },
+      });
+      expect(cbApproveRes.handled).toBe(true);
+      expect(cbApproveRes.reply).toContain('marked PAID');
+      expect(cbApproveRes.reply).toContain('100');
     } finally {
       sendSpy.mockRestore();
+      ansSpy.mockRestore();
     }
   });
 

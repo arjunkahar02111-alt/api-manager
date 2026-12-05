@@ -732,7 +732,10 @@ export interface IWalletTransaction {
   currency: string;
   description: string;
   referenceId?: string;
+  apiId?: string;
   apiSlug?: string;
+  costPerHit?: number;
+  creditsGranted?: number;
   createdBy: string;
   createdAt: Date;
 }

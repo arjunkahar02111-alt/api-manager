@@ -392,34 +392,53 @@ app.all('/v1*', async (req, res) => {
       if ((customer.walletBalance ?? 0) < callPrice) {
         statusCode = 402;
         errorCode = 'INSUFFICIENT_WALLET_BALANCE';
+        const payUrl = process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar';
+        const botUrl = 'https://t.me/Apimanagerarjunbot?start=topup';
         return res.status(402).json(buildGatewayErrorResponse({
           code: 'INSUFFICIENT_WALLET_BALANCE',
-          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}.`,
+          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}. Pay via ${payUrl} or top up on Telegram ${botUrl}`,
           developerTag: customer.developerTag,
           reqLeft: 0,
           reqTotal: customer.dailyRequestLimit,
           expiresAt: customer.expiresAt,
           announcement: matchedAnnouncement || undefined,
           durationMs: Date.now() - start,
+          extra: {
+            wallet_balance: customer.walletBalance ?? 0,
+            cost_per_hit: callPrice,
+            currency: customer.currency || 'INR',
+            payment_url: payUrl,
+            telegram_bot: botUrl,
+          },
         }));
       }
     }
+
+    const effectiveReqLeft = isWalletCharged
+      ? Math.max(0, Math.floor((customer.walletBalance ?? 0) / callPrice) - 1)
+      : quotaResult.remainingDaily !== undefined
+        ? quotaResult.remainingDaily
+        : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0));
+
+    const effectiveReqTotal = isWalletCharged
+      ? Math.max(effectiveReqLeft + 1, Math.floor((customer.walletBalance ?? 0) / callPrice))
+      : quotaResult.dailyLimit || customer.dailyRequestLimit || 5000;
 
     let proxyResult;
     try {
       if (customer.isSandbox) {
         proxyResult = ProxyEngine.serveSandboxResponse(res, route, {
           developerTag: customer.developerTag || 'arjunkahar',
-          reqLeft: quotaResult.remainingDaily !== undefined ? quotaResult.remainingDaily : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0)),
-          reqTotal: quotaResult.dailyLimit || customer.dailyRequestLimit || 5000,
+          reqLeft: effectiveReqLeft,
+          reqTotal: effectiveReqTotal,
           expiresAt: customer.expiresAt,
           announcement: matchedAnnouncement || undefined,
         }, start);
       } else {
         proxyResult = await ProxyEngine.forwardRequest(req, res, route, {
           developerTag: customer.developerTag || 'arjunkahar',
-          reqLeft: quotaResult.remainingDaily !== undefined ? quotaResult.remainingDaily : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0)),
-          reqTotal: quotaResult.dailyLimit || customer.dailyRequestLimit || 5000,
+          reqLeft: effectiveReqLeft,
+          reqTotal: effectiveReqTotal,
           expiresAt: customer.expiresAt,
           announcement: matchedAnnouncement || undefined,
         }, subPath, redis);
@@ -439,14 +458,20 @@ app.all('/v1*', async (req, res) => {
             { returnDocument: 'after' }
           );
           if (updated) {
+            const newBal = Number(updated.walletBalance ?? 0);
+            res.setHeader('X-Wallet-Balance', String(newBal));
+            res.setHeader('X-Cost-Per-Hit', String(callPrice));
             await db.collection('wallet_transactions').insertOne({
               customerId: customer.customerId,
               type: 'debit',
               amount: callPrice,
-              balanceAfter: updated.walletBalance ?? 0,
+              balanceAfter: newBal,
               currency: customer.currency || 'INR',
-              description: `API call charge: ${route.slug}`,
+              description: `API call charge: ${route.slug} (${customer.currency || 'INR'} ${callPrice}/hit)`,
+              apiId: route.id,
               apiSlug: route.slug,
+              costPerHit: callPrice,
+              creditsGranted: -1,
               createdBy: 'gateway',
               createdAt: new Date(),
               updatedAt: new Date(),

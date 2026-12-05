@@ -41,6 +41,9 @@ router.post('/customers/:id/wallet', async (req: AuthenticatedAdminRequest, res,
       type: validated.type,
       description: validated.description,
       referenceId: validated.referenceId,
+      apiId: req.body?.apiId,
+      costPerHit: req.body?.costPerHit ? Number(req.body.costPerHit) : undefined,
+      enablePaidMode: req.body?.enablePaidMode,
       createdBy: req.admin!.username,
     });
     return sendSuccess(res, result, 'Wallet balance updated successfully');
@@ -75,7 +78,11 @@ router.post('/orders/:orderId/mark-paid', requireSuperAdmin, async (req: Authent
       req.params.orderId as string,
       req.admin!.username,
       req.body?.referenceId,
-      overrideAmt && !isNaN(overrideAmt) && overrideAmt > 0 ? overrideAmt : undefined
+      overrideAmt && !isNaN(overrideAmt) && overrideAmt > 0 ? overrideAmt : undefined,
+      {
+        apiId: req.body?.apiId,
+        costPerHit: req.body?.costPerHit ? Number(req.body.costPerHit) : undefined,
+      }
     );
     if (!result.alreadyProcessed && result.order?.metadata?.telegramChatId) {
       TelegramBotService.sendMessage(
