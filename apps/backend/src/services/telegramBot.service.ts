@@ -91,6 +91,13 @@ export class TelegramBotService {
         await this.sendMessage(chatId, `⛔ Customer <code>${customerId}</code> suspended.`);
         return { handled: true };
       }
+      if (data.startsWith('approve_order:')) {
+        const orderId = data.slice(14);
+        const res = await BillingService.markOrderPaid(orderId, 'telegram_admin');
+        await this.answerCallback(cb.id, res.alreadyProcessed ? 'Already paid' : 'Approved & credited!');
+        await this.sendMessage(chatId, `✅ Order <code>${orderId}</code> marked PAID (${res.order.currency} ${res.order.amount}).`);
+        return { handled: true };
+      }
       await this.answerCallback(cb.id, 'Unknown action');
       return { handled: false };
     }
@@ -125,6 +132,7 @@ export class TelegramBotService {
               '/renew &lt;username&gt; &lt;days&gt; — Extend expiry',
               '/resetusage &lt;username&gt; — Reset daily quota',
               '/wallet &lt;username&gt; &lt;amount&gt; — Credit wallet',
+              '/approve &lt;orderId&gt; — Approve pending Razorpay.me order',
               '',
               '<b>Client Commands:</b>',
               '/link &lt;apiKey&gt;, /status, /topup &lt;amount&gt;, /announcements',
@@ -195,8 +203,17 @@ export class TelegramBotService {
             `telegram:${cust.username}`
           );
           reply = order.paymentLinkUrl
-            ? `💳 <b>Razorpay Payment Link (${order.currency} ${order.amount})</b>\nPay here: ${order.paymentLinkUrl}\n\nYour wallet credits automatically on payment!`
-            : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}. Configure Razorpay keys in System Settings for instant checkout links.`;
+            ? `💳 <b>Pay ${order.currency} ${order.amount} via Razorpay</b>\nLink: ${order.paymentLinkUrl}\nOrder ID: <code>${order.orderId}</code>\n\nSend payment screenshot or Order ID to admin after paying!`
+            : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}.`;
+          if (cfg.adminChatId && order.provider === 'razorpay_me') {
+            await this.sendMessage(
+              cfg.adminChatId,
+              `💳 <b>New Razorpay.me Top-up Request</b>\nClient: <b>${cust.username}</b>\nAmount: <b>${order.currency} ${order.amount}</b>\nOrder: <code>${order.orderId}</code>\nLink: ${order.paymentLinkUrl}`,
+              {
+                inline_keyboard: [[{ text: '✅ Approve & Credit Wallet', callback_data: `approve_order:${order.orderId}` }]],
+              }
+            );
+          }
         }
       } else if (cmd === '/announcements') {
         const list = await Announcement.find({
@@ -330,6 +347,16 @@ export class TelegramBotService {
             createdBy: 'telegram_admin',
           });
           reply = `💰 Credited ${cust.currency || 'INR'} ${amount} to <b>${cust.username}</b>. New balance: <b>${res.customer.walletBalance}</b>.`;
+        }
+      } else if (cmd === '/approve') {
+        const orderId = parts[1];
+        if (!orderId) {
+          reply = 'Usage: <code>/approve ord_...</code>';
+        } else {
+          const res = await BillingService.markOrderPaid(orderId, 'telegram_admin');
+          reply = res.alreadyProcessed
+            ? `ℹ️ Order <code>${orderId}</code> was already marked paid.`
+            : `✅ Order <code>${orderId}</code> approved & credited (${res.order.currency} ${res.order.amount}).`;
         }
       } else {
         reply = 'Unknown command. Send /help for available commands.';

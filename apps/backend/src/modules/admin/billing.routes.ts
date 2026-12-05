@@ -67,4 +67,17 @@ router.post('/orders', async (req: AuthenticatedAdminRequest, res, next) => {
   }
 });
 
+router.post('/orders/:orderId/mark-paid', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const result = await BillingService.markOrderPaid(
+      req.params.orderId as string,
+      req.admin!.username,
+      req.body?.referenceId
+    );
+    return sendSuccess(res, result, 'Order marked paid and fulfilled');
+  } catch (err) {
+    next(err);
+  }
+});
+
 export default router;

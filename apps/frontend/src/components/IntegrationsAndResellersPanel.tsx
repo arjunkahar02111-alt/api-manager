@@ -7,6 +7,7 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
   const [tgToken, setTgToken] = useState('');
   const [tgChatId, setTgChatId] = useState('');
   const [tgPolling, setTgPolling] = useState(true);
+  const [rzpMeUrl, setRzpMeUrl] = useState('https://razorpay.me/@arjunkahar');
   const [rzpKeyId, setRzpKeyId] = useState('');
   const [rzpKeySecret, setRzpKeySecret] = useState('');
   const [rzpWebhookSecret, setRzpWebhookSecret] = useState('');
@@ -31,6 +32,7 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
       setIntegrations(intRes.data);
       setTgChatId(intRes.data.telegram?.adminChatId || '');
       setTgPolling(intRes.data.telegram?.pollingEnabled ?? true);
+      setRzpMeUrl(intRes.data.razorpay?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar');
     }
     if (resRes.success) {
       setResellers(resRes.data || []);
@@ -55,6 +57,7 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
             pollingEnabled: tgPolling,
           },
           razorpay: {
+            ...(rzpMeUrl ? { razorpayMeUrl: rzpMeUrl } : {}),
             ...(rzpKeyId ? { keyId: rzpKeyId } : {}),
             ...(rzpKeySecret ? { keySecret: rzpKeySecret } : {}),
             ...(rzpWebhookSecret ? { webhookSecret: rzpWebhookSecret } : {}),
@@ -179,11 +182,18 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
 
           <div className="space-y-3">
             <div className="text-xs font-bold text-[#C77DFF] uppercase flex items-center gap-1.5">
-              <CreditCard className="w-3.5 h-3.5" /> Razorpay &amp; Payment Webhook ({integrations?.razorpay?.configured ? 'Configured' : 'Not Set'})
+              <CreditCard className="w-3.5 h-3.5" /> Razorpay.me &amp; API Keys ({integrations?.razorpay?.configured ? 'API Live' : 'Razorpay.me Active'})
             </div>
             <input
+              type="url"
+              placeholder="Razorpay.me Instant URL (https://razorpay.me/@arjunkahar)"
+              value={rzpMeUrl}
+              onChange={(e) => setRzpMeUrl(e.target.value)}
+              className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"
+            />
+            <input
               type="text"
-              placeholder={integrations?.razorpay?.keyIdMasked || 'Razorpay Key ID (rzp_live_...)'}
+              placeholder={integrations?.razorpay?.keyIdMasked || 'Razorpay Key ID (optional until KYC verified)'}
               value={rzpKeyId}
               onChange={(e) => setRzpKeyId(e.target.value)}
               className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"

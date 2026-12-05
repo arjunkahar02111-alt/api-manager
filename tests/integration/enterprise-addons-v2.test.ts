@@ -124,6 +124,21 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       .set('Authorization', `Bearer ${adminToken}`);
     expect(txRes.status).toBe(200);
     expect(txRes.body.data.length).toBeGreaterThanOrEqual(2);
+
+    // Razorpay.me instant link fallback + 1-click mark-paid approval
+    const rzpMeOrder = await request(app)
+      .post('/api/v1/admin/billing/orders')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ customerId, amount: 499, currency: 'INR', purpose: 'wallet_topup' });
+    expect(rzpMeOrder.status).toBe(201);
+    expect(rzpMeOrder.body.data.provider).toBe('razorpay_me');
+    expect(rzpMeOrder.body.data.paymentLinkUrl).toBe('https://razorpay.me/@arjunkahar/499');
+
+    const markPaidRes = await request(app)
+      .post(`/api/v1/admin/billing/orders/${rzpMeOrder.body.data.orderId}/mark-paid`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(markPaidRes.status).toBe(200);
+    expect(markPaidRes.body.data.order.status).toBe('paid');
   });
 
   it('4. Public GET /api/v1/status should return sanitized operational status without auth', async () => {

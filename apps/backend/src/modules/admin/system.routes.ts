@@ -34,6 +34,7 @@ router.get('/integrations', requireSuperAdmin, async (_req, res, next) => {
       },
       razorpay: {
         configured: Boolean(rzp.keyId && rzp.keySecret),
+        razorpayMeUrl: rzp.razorpayMeUrl,
         keyIdMasked: mask(rzp.keyId),
         hasKeySecret: Boolean(rzp.keySecret),
         hasWebhookSecret: Boolean(rzp.webhookSecret),
@@ -68,6 +69,9 @@ router.put('/integrations', requireSuperAdmin, async (req: AuthenticatedAdminReq
     }
 
     if (razorpay) {
+      if (typeof razorpay.razorpayMeUrl === 'string' && razorpay.razorpayMeUrl.trim()) {
+        await SettingsService.setSecret('razorpay_me_url', razorpay.razorpayMeUrl.trim(), 'Razorpay.me Instant Payment URL', actor);
+      }
       if (typeof razorpay.keyId === 'string' && razorpay.keyId.trim()) {
         await SettingsService.setSecret('razorpay_key_id', razorpay.keyId.trim(), 'Razorpay Key ID', actor);
       }

@@ -285,11 +285,38 @@ export const AdminPayments: React.FC = () => {
             Create Payment Order / Link
           </button>
           {orders.length > 0 && (
-            <div className="text-[11px] text-[#A39BAD] pt-2 border-t border-[#1F1930] space-y-1 max-h-28 overflow-y-auto">
-              {orders.slice(0, 4).map((o) => (
-                <div key={o._id} className="flex justify-between">
-                  <span>{o.orderId} ({o.purpose})</span>
-                  <span className="text-white">{o.currency} {o.amount} — {o.status}</span>
+            <div className="text-[11px] text-[#A39BAD] pt-2 border-t border-[#1F1930] space-y-2 max-h-40 overflow-y-auto">
+              {orders.slice(0, 6).map((o) => (
+                <div key={o._id} className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="truncate">
+                    <span className="text-white">{o.orderId}</span> ({o.purpose})
+                    {o.paymentLinkUrl && (
+                      <a
+                        href={o.paymentLinkUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="ml-2 text-[#C77DFF] underline"
+                      >
+                        {o.paymentLinkUrl}
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-white">{o.currency} {o.amount} — {o.status}</span>
+                    {o.status !== 'paid' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const r = await apiRequest(`/api/v1/admin/billing/orders/${o.orderId}/mark-paid`, { method: 'POST' }, 'admin');
+                          setActionMsg(r.success ? `Order ${o.orderId} marked paid & credited.` : r.error?.message || 'Failed');
+                          fetchPayments();
+                        }}
+                        className="px-2 py-0.5 bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-[10px] uppercase font-bold"
+                      >
+                        Mark Paid
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

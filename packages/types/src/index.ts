@@ -740,7 +740,7 @@ export interface IWalletTransaction {
 export interface IPaymentOrder {
   _id: string;
   orderId: string;
-  provider: 'razorpay' | 'generic_webhook';
+  provider: 'razorpay' | 'razorpay_me' | 'generic_webhook';
   customerId?: string;
   customerUsername?: string;
   planId?: string;

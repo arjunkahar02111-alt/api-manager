@@ -90,7 +90,7 @@ export class BillingService {
     const rzpCfg = await SettingsService.getRazorpayConfig();
 
     let paymentLinkUrl = '';
-    let provider: 'razorpay' | 'generic_webhook' = 'generic_webhook';
+    let provider: 'razorpay' | 'razorpay_me' | 'generic_webhook' = 'generic_webhook';
 
     if (rzpCfg.keyId && rzpCfg.keySecret) {
       try {
@@ -120,8 +120,16 @@ export class BillingService {
           provider = 'razorpay';
         }
       } catch (err: any) {
-        console.warn('[BillingService] Razorpay link generation failed, falling back to tracked order:', err.message);
+        console.warn('[BillingService] Razorpay link generation failed, falling back to razorpay.me link:', err.message);
       }
+    }
+
+    if (!paymentLinkUrl && rzpCfg.razorpayMeUrl) {
+      const base = rzpCfg.razorpayMeUrl.trim().replace(/\/+$/, '');
+      const normalized = base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`;
+      const amtStr = Number.isInteger(params.amount) ? String(params.amount) : params.amount.toFixed(2);
+      paymentLinkUrl = `${normalized}/${amtStr}`;
+      provider = 'razorpay_me';
     }
 
     const order = await PaymentOrder.create({
@@ -140,6 +148,84 @@ export class BillingService {
     });
 
     return order;
+  }
+
+  private static async fulfillPaidOrder(order: any, sourceLabel: string, providerPaymentId?: string) {
+    let provisionedKey: string | undefined;
+    const targetCustomerId = order.customerId;
+
+    if (order.purpose === 'new_key_provision' && !targetCustomerId) {
+      const uname = (order.customerUsername || `client_${crypto.randomBytes(3).toString('hex')}`).toLowerCase();
+      const { rawKey, keyPrefix, keyHash } = generateApiKey();
+      const created = await Customer.create({
+        username: uname,
+        fullName: uname,
+        email: `${uname}@karviontechnologies.in`,
+        status: 'active',
+        dailyRequestLimit: 5000,
+        monthlyRequestLimit: 150000,
+        lifetimeRequestLimit: 1000000,
+        expiresAt: new Date(Date.now() + (order.extendDays || 30) * 86400000),
+        walletBalance: order.amount,
+        billingMode: 'hybrid',
+        currency: order.currency,
+        createdBy: sourceLabel,
+      });
+      await ApiKey.create({
+        customerId: created._id.toString(),
+        keyHash,
+        keyPrefix,
+        name: 'Auto-Provisioned Key',
+        status: 'active',
+      });
+      order.customerId = created._id.toString();
+      await order.save();
+      provisionedKey = rawKey;
+    } else if (targetCustomerId) {
+      if (order.purpose === 'plan_renewal') {
+        const cust = await Customer.findById(targetCustomerId);
+        if (cust) {
+          const baseTime = Math.max(Date.now(), cust.expiresAt.getTime());
+          cust.expiresAt = new Date(baseTime + (order.extendDays || 30) * 86400000);
+          if (cust.status === 'expired') cust.status = 'active';
+          await cust.save();
+          await this.invalidateCustomerKeyCache(cust._id.toString());
+        }
+      } else {
+        await this.adjustWallet({
+          customerId: targetCustomerId,
+          amount: order.amount,
+          type: sourceLabel.includes('razorpay') ? 'razorpay_topup' : 'webhook_topup',
+          description: `Payment (${order.orderId}) via ${sourceLabel}`,
+          createdBy: sourceLabel,
+          referenceId: providerPaymentId || order.orderId,
+        });
+      }
+    }
+
+    NotificationService.notify({
+      type: 'PAYMENT_RECEIVED',
+      title: `Payment Captured (${order.currency} ${order.amount})`,
+      message: `Order ${order.orderId} via ${sourceLabel} completed (${order.purpose}).`,
+      severity: 'LOW',
+      metadata: { orderId: order.orderId, customerId: order.customerId },
+    }).catch(() => {});
+
+    return { order, provisionedKey };
+  }
+
+  static async markOrderPaid(orderId: string, approvedBy: string, referenceId?: string) {
+    const order = await PaymentOrder.findOne({ orderId });
+    if (!order) throw new NotFoundError(`Payment order ${orderId} not found`);
+    if (order.status === 'paid') return { alreadyProcessed: true, order };
+
+    order.status = 'paid';
+    order.paidAt = new Date();
+    if (referenceId) order.providerPaymentId = referenceId;
+    await order.save();
+
+    const fulfilled = await this.fulfillPaidOrder(order, `admin:${approvedBy}`, referenceId);
+    return { alreadyProcessed: false, ...fulfilled };
   }
 
   static async processPaymentWebhook(
@@ -216,68 +302,11 @@ export class BillingService {
       order.status = 'paid';
       order.paidAt = new Date();
       order.providerPaymentId = providerPaymentId;
+      if (customerId && !order.customerId) order.customerId = customerId;
       await order.save();
     }
 
-    let provisionedKey: string | undefined;
-    const targetCustomerId = order.customerId || customerId;
-
-    if (order.purpose === 'new_key_provision' && !targetCustomerId) {
-      const uname = (order.customerUsername || `client_${crypto.randomBytes(3).toString('hex')}`).toLowerCase();
-      const { rawKey, keyPrefix, keyHash } = generateApiKey();
-      const created = await Customer.create({
-        username: uname,
-        fullName: uname,
-        email: `${uname}@karviontechnologies.in`,
-        status: 'active',
-        dailyRequestLimit: 5000,
-        monthlyRequestLimit: 150000,
-        lifetimeRequestLimit: 1000000,
-        expiresAt: new Date(Date.now() + (order.extendDays || 30) * 86400000),
-        walletBalance: order.amount,
-        currency: order.currency,
-        createdBy: `webhook:${provider}`,
-      });
-      await ApiKey.create({
-        customerId: created._id.toString(),
-        keyHash,
-        keyPrefix,
-        name: 'Auto-Provisioned Key',
-        status: 'active',
-      });
-      order.customerId = created._id.toString();
-      await order.save();
-      provisionedKey = rawKey;
-    } else if (targetCustomerId) {
-      if (order.purpose === 'plan_renewal') {
-        const cust = await Customer.findById(targetCustomerId);
-        if (cust) {
-          const baseTime = Math.max(Date.now(), cust.expiresAt.getTime());
-          cust.expiresAt = new Date(baseTime + (order.extendDays || 30) * 86400000);
-          if (cust.status === 'expired') cust.status = 'active';
-          await cust.save();
-          await this.invalidateCustomerKeyCache(cust._id.toString());
-        }
-      } else {
-        await this.adjustWallet({
-          customerId: targetCustomerId,
-          amount: order.amount,
-          type: provider === 'razorpay' ? 'razorpay_topup' : 'webhook_topup',
-          description: `Automated ${provider} payment (${order.orderId})`,
-          createdBy: `webhook:${provider}`,
-          referenceId: providerPaymentId || order.orderId,
-        });
-      }
-    }
-
-    NotificationService.notify({
-      type: 'PAYMENT_RECEIVED',
-      title: `Payment Captured (${order.currency} ${order.amount})`,
-      message: `Order ${order.orderId} via ${provider} completed (${order.purpose}).`,
-      severity: 'LOW',
-      metadata: { orderId: order.orderId, customerId: order.customerId },
-    }).catch(() => {});
-
-    return { alreadyProcessed: false, order, provisionedKey };
+    const fulfilled = await this.fulfillPaidOrder(order, `webhook:${provider}`, providerPaymentId);
+    return { alreadyProcessed: false, ...fulfilled };
   }
 }

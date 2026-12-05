@@ -45,12 +45,14 @@ export class SettingsService {
     keySecret: string;
     webhookSecret: string;
     genericWebhookSecret: string;
+    razorpayMeUrl: string;
   }> {
-    const [keyId, keySecret, webhookSecret, genericWebhookSecret] = await Promise.all([
+    const [keyId, keySecret, webhookSecret, genericWebhookSecret, razorpayMeUrl] = await Promise.all([
       this.getSecret('razorpay_key_id'),
       this.getSecret('razorpay_key_secret'),
       this.getSecret('razorpay_webhook_secret'),
       this.getSecret('generic_payment_webhook_secret'),
+      this.getSecret('razorpay_me_url'),
     ]);
 
     return {
@@ -58,6 +60,7 @@ export class SettingsService {
       keySecret: keySecret || process.env.RAZORPAY_KEY_SECRET || '',
       webhookSecret: webhookSecret || process.env.RAZORPAY_WEBHOOK_SECRET || '',
       genericWebhookSecret: genericWebhookSecret || process.env.PAYMENT_WEBHOOK_SECRET || 'karvion_payment_webhook_secret',
+      razorpayMeUrl: razorpayMeUrl || process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar',
     };
   }
 }
