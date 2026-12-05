@@ -9,6 +9,7 @@ import { Footer } from './components/Footer';
 import { DeveloperProfileModal } from './components/DeveloperProfileModal';
 import { CommandPalette } from './components/CommandPalette';
 import { Login } from './pages/Login';
+import { PublicStatusPage } from './pages/Status';
 import { LoadingBrand } from './components/branding';
 import { useUI } from './context/UIContext';
 
@@ -60,6 +61,7 @@ const AdminLayout: React.FC = () => {
             <Route path="/admin/backups" element={<AdminBackups />} />
             <Route path="/admin/audit" element={<AdminAudit />} />
             <Route path="/admin/maintenance" element={<AdminMaintenance />} />
+            <Route path="/status" element={<PublicStatusPage />} />
             <Route path="*" element={<Navigate to="/admin/overview" replace />} />
           </Routes>
         </main>
@@ -78,10 +80,11 @@ export const App: React.FC = () => {
     return <LoadingBrand message="Initializing Karvion Administrator Control Center..." />;
   }
 
-  // Unauthenticated -> Admin Clearance Login
-  if (!role || role !== 'super_admin') {
+  // Unauthenticated -> Admin Clearance Login (Public /status always accessible)
+  if (!role || (role !== 'super_admin' && role !== 'reseller')) {
     return (
       <Routes>
+        <Route path="/status" element={<PublicStatusPage />} />
         <Route path="/login" element={<Login />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>

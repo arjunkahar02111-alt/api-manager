@@ -87,6 +87,15 @@ const ApiCatalogSchema = new Schema<ApiCatalogDocument>(
       expiry: { type: String },
       lastSyncedAt: { type: Date },
     },
+    backupUpstreams: { type: Schema.Types.Mixed, default: [] },
+    upstreamKeyPool: { type: Schema.Types.Mixed, default: [] },
+    circuitBreaker: {
+      enabled: { type: Boolean, default: true },
+      failureThreshold: { type: Number, default: 5 },
+      resetTimeoutMs: { type: Number, default: 30000 },
+    },
+    pricePerCall: { type: Number, default: 0 },
+    responseTransform: { type: Schema.Types.Mixed, default: undefined },
   },
   { timestamps: true }
 );

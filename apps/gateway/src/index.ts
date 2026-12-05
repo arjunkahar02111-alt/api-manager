@@ -13,6 +13,7 @@ import { QuotaEngine } from './quota/quotaEngine.js';
 import { ProxyEngine } from './proxy/proxyEngine.js';
 import { isIpAllowed, AppError, buildGatewayErrorResponse, formatExpiryDate } from '@arjun/shared';
 import { AntiSharingGuard, getClientIp } from './security/antiSharingGuard.js';
+import { GeoFencingGuard, AbuseScorer } from './security/geoFencing.js';
 import { AnnouncementManager } from './announcements/announcementManager.js';
 
 const app = express();
@@ -288,8 +289,13 @@ app.all('/v1*', async (req, res) => {
     }
     customerId = customer.customerId;
 
-    // Strict Single-IP Locking & Anti-Key Sharing Enforcement
-    await AntiSharingGuard.enforce(req, customer, redis);
+    // Strict Single-IP Locking & Anti-Key Sharing Enforcement (live keys)
+    if (!customer.isSandbox) {
+      await AntiSharingGuard.enforce(req, customer, redis);
+    }
+
+    // Geo-IP / ASN / VPN Fencing
+    await GeoFencingGuard.enforce(req, customer, clientIp, redis);
 
     // Match Active Announcement for Client & API Route
     const activeAnnouncements = await AnnouncementManager.getActiveAnnouncements(redis);
@@ -380,19 +386,75 @@ app.all('/v1*', async (req, res) => {
     res.setHeader('X-RateLimit-Limit', (quotaResult.dailyLimit || customer.dailyRequestLimit).toString());
     res.setHeader('X-RateLimit-Remaining', (quotaResult.remainingDaily ?? 0).toString());
 
+    const callPrice = Number(route.pricePerCall || 0);
+    const isWalletCharged = !customer.isSandbox && (customer.billingMode === 'wallet' || customer.billingMode === 'hybrid') && callPrice > 0;
+    if (isWalletCharged) {
+      if ((customer.walletBalance ?? 0) < callPrice) {
+        statusCode = 402;
+        errorCode = 'INSUFFICIENT_WALLET_BALANCE';
+        return res.status(402).json(buildGatewayErrorResponse({
+          code: 'INSUFFICIENT_WALLET_BALANCE',
+          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}.`,
+          developerTag: customer.developerTag,
+          reqLeft: 0,
+          reqTotal: customer.dailyRequestLimit,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+          durationMs: Date.now() - start,
+        }));
+      }
+    }
+
     let proxyResult;
     try {
-      proxyResult = await ProxyEngine.forwardRequest(req, res, route, {
-        developerTag: customer.developerTag || 'arjunkahar',
-        reqLeft: quotaResult.remainingDaily !== undefined ? quotaResult.remainingDaily : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0)),
-        reqTotal: quotaResult.dailyLimit || customer.dailyRequestLimit || 5000,
-        expiresAt: customer.expiresAt,
-        announcement: matchedAnnouncement || undefined,
-      }, subPath, redis);
+      if (customer.isSandbox) {
+        proxyResult = ProxyEngine.serveSandboxResponse(res, route, {
+          developerTag: customer.developerTag || 'arjunkahar',
+          reqLeft: quotaResult.remainingDaily !== undefined ? quotaResult.remainingDaily : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0)),
+          reqTotal: quotaResult.dailyLimit || customer.dailyRequestLimit || 5000,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+        }, start);
+      } else {
+        proxyResult = await ProxyEngine.forwardRequest(req, res, route, {
+          developerTag: customer.developerTag || 'arjunkahar',
+          reqLeft: quotaResult.remainingDaily !== undefined ? quotaResult.remainingDaily : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0)),
+          reqTotal: quotaResult.dailyLimit || customer.dailyRequestLimit || 5000,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+        }, subPath, redis);
+      }
       statusCode = proxyResult.statusCode;
       requestBytes = proxyResult.requestBytes;
       responseBytes = proxyResult.responseBytes;
       upstreamStatus = proxyResult.upstreamStatus;
+
+      // Wallet pay-per-call deduction strictly on successful upstream responses
+      if (isWalletCharged && statusCode >= 200 && statusCode < 400) {
+        const db = mongoose.connection.db;
+        if (db) {
+          const updated = await db.collection('customers').findOneAndUpdate(
+            { _id: new mongoose.Types.ObjectId(customer.customerId), walletBalance: { $gte: callPrice } },
+            { $inc: { walletBalance: -callPrice } },
+            { returnDocument: 'after' }
+          );
+          if (updated) {
+            await db.collection('wallet_transactions').insertOne({
+              customerId: customer.customerId,
+              type: 'debit',
+              amount: callPrice,
+              balanceAfter: updated.walletBalance ?? 0,
+              currency: customer.currency || 'INR',
+              description: `API call charge: ${route.slug}`,
+              apiSlug: route.slug,
+              createdBy: 'gateway',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            });
+            await redis.del(`auth:key:${customer.keyHash}`).catch(() => {});
+          }
+        }
+      }
     } finally {
       await quotaEngine.releaseConcurrency(customer.customerId);
       const totalBytes = requestBytes + responseBytes;
@@ -435,6 +497,7 @@ app.all('/v1*', async (req, res) => {
 
     gatewayRequestsCounter.inc({ route: req.path, method: req.method, status_code: statusCode.toString() });
     gatewayLatencyHistogram.observe({ route: req.path, status_code: statusCode.toString() }, duration / 1000);
+    AbuseScorer.recordOutcome(customer, statusCode, sourceIp, req.originalUrl, redis).catch(() => {});
 
     // Live Telemetry Event Stream Broadcast
     redis.publish(

@@ -32,7 +32,7 @@ export const CustomerLoginSchema = z.object({
     .string()
     .min(10)
     .max(128)
-    .regex(/^arjun_live_[a-zA-Z0-9_-]+$/, 'Invalid API key format. Must start with arjun_live_'),
+    .regex(/^arjun_(live|test)_[a-zA-Z0-9_-]+$/, 'Invalid API key format. Must start with arjun_live_ or arjun_test_'),
 });
 
 export const CreateCustomerSchema = z.object({
@@ -60,8 +60,14 @@ export const CreateCustomerSchema = z.object({
   autoBanOnKeySharing: z.boolean().default(true).optional(),
   tags: z.array(z.string()).default([]),
   developerTag: z.string().max(50).default('arjunkahar').optional(),
+  walletBalance: z.number().min(0).default(0).optional(),
+  billingMode: z.enum(['quota', 'wallet', 'hybrid']).default('quota').optional(),
+  allowedCountries: z.array(z.string().length(2)).default([]).optional(),
+  blockedCountries: z.array(z.string().length(2)).default([]).optional(),
+  blockVpnDatacenter: z.boolean().default(false).optional(),
+  telegramChatId: z.string().max(50).optional(),
   price: z.number().min(0).default(0).optional(),
-  currency: z.string().default('USD').optional(),
+  currency: z.string().default('INR').optional(),
 });
 
 export const UpdateCustomerSchema = z.object({
@@ -83,6 +89,13 @@ export const UpdateCustomerSchema = z.object({
   autoBanOnKeySharing: z.boolean().optional(),
   tags: z.array(z.string()).optional(),
   developerTag: z.string().max(50).optional(),
+  walletBalance: z.number().min(0).optional(),
+  billingMode: z.enum(['quota', 'wallet', 'hybrid']).optional(),
+  allowedCountries: z.array(z.string().length(2)).optional(),
+  blockedCountries: z.array(z.string().length(2)).optional(),
+  blockVpnDatacenter: z.boolean().optional(),
+  telegramChatId: z.string().max(50).nullable().optional(),
+  sandboxEnabled: z.boolean().optional(),
   status: z.enum(['active', 'suspended', 'expired']).optional(),
 });
 
@@ -134,6 +147,41 @@ export const CreateApiCatalogSchema = z.object({
     .default({ enabled: true, endpointPath: '/health', intervalSeconds: 60 }),
   status: z.enum(['active', 'disabled', 'maintenance']).default('active'),
   allowedPlans: z.array(z.string()).default(['*']),
+  pricePerCall: z.number().min(0).default(0).optional(),
+  backupUpstreams: z
+    .array(
+      z.object({
+        url: z.string().url(),
+        path: z.string().optional(),
+        priority: z.number().int().min(1).max(100).default(1),
+        weight: z.number().int().min(1).max(100).default(1).optional(),
+        enabled: z.boolean().default(true),
+      })
+    )
+    .optional(),
+  circuitBreaker: z
+    .object({
+      enabled: z.boolean().default(true),
+      failureThreshold: z.number().int().min(1).max(100).default(5),
+      resetTimeoutMs: z.number().int().min(5000).max(600000).default(30000),
+    })
+    .optional(),
+  responseTransform: z
+    .object({
+      enabled: z.boolean().default(false),
+      stripFields: z.array(z.string()).optional(),
+      renameFields: z.record(z.string()).optional(),
+      maskFields: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            visibleChars: z.number().int().min(0).max(20).optional(),
+          })
+        )
+        .optional(),
+      injectFields: z.record(z.unknown()).optional(),
+    })
+    .optional(),
 });
 
 export const CreateSubscriptionPlanSchema = z.object({
@@ -396,6 +444,43 @@ export const UpdateDeveloperProfileSchema = z.object({
       portfolio: true,
       youtube: true,
     }),
+});
+
+export const WalletAdjustmentSchema = z.object({
+  amount: z.number().positive().max(10000000),
+  type: z.enum(['credit', 'debit', 'refund']),
+  description: z.string().min(2).max(200),
+  referenceId: z.string().max(100).optional(),
+});
+
+export const CreatePaymentOrderSchema = z.object({
+  customerId: z.string().optional(),
+  customerUsername: z.string().optional(),
+  planId: z.string().optional(),
+  amount: z.number().positive(),
+  currency: z.string().length(3).default('INR'),
+  purpose: z.enum(['wallet_topup', 'plan_renewal', 'new_key_provision']).default('wallet_topup'),
+  extendDays: z.number().int().min(1).max(3650).optional(),
+});
+
+export const CreateResellerSchema = z.object({
+  username: z.string().min(3).max(40).regex(/^[a-zA-Z0-9_-]+$/),
+  password: z.string().min(8).max(100),
+  creditBalance: z.number().min(0).default(0),
+  maxCustomers: z.number().int().min(1).max(10000).default(50),
+  defaultDeveloperTag: z.string().min(1).max(50).default('arjunkahar'),
+  allowedApiIds: z.array(z.string()).default(['*']),
+  commissionPercent: z.number().min(0).max(100).default(0),
+});
+
+export const UpdateResellerSchema = z.object({
+  isActive: z.boolean().optional(),
+  creditBalance: z.number().min(0).optional(),
+  addCredits: z.number().optional(),
+  maxCustomers: z.number().int().min(1).max(10000).optional(),
+  defaultDeveloperTag: z.string().min(1).max(50).optional(),
+  allowedApiIds: z.array(z.string()).optional(),
+  commissionPercent: z.number().min(0).max(100).optional(),
 });
 
 

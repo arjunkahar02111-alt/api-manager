@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { SidebarBrand } from './branding';
 import { useUI } from '../context/UIContext';
+import { useAuth } from '../context/AuthContext';
 import {
   LayoutDashboard,
   Key,
@@ -27,6 +28,7 @@ import {
 
 export const Sidebar: React.FC = () => {
   const { mobileMenuOpen, closeMobileMenu, openDeveloperModal } = useUI();
+  const { role } = useAuth();
   const location = useLocation();
 
   // Automatically close mobile drawer when route changes
@@ -34,26 +36,27 @@ export const Sidebar: React.FC = () => {
     closeMobileMenu();
   }, [location.pathname]);
 
-  const links = [
-    { to: '/admin/overview', label: 'Overview', icon: LayoutDashboard },
-    { to: '/admin/announcements', label: 'Dynamic Announcements', icon: Megaphone },
-    { to: '/admin/distribution', label: 'API Sales & Delivery', icon: Share2 },
-    { to: '/admin/response-studio', label: 'API Response Studio', icon: Sliders },
-    { to: '/admin/apis', label: 'API Catalog & Endpoints', icon: Layers },
-    { to: '/admin/customers', label: 'Client Management', icon: Users },
-    { to: '/admin/maintenance', label: 'Maintenance Control', icon: AlertTriangle },
-    { to: '/admin/security', label: 'Security & Live Monitor', icon: ShieldAlert },
-    { to: '/admin/hosting', label: 'App Hosting & Deploy', icon: Server },
-    { to: '/admin/logs', label: 'Gateway Logs', icon: History },
-    { to: '/admin/health', label: 'Health Telemetry', icon: HeartPulse },
-    { to: '/admin/system', label: 'System Monitor', icon: Cpu },
-    { to: '/admin/analytics', label: 'Traffic Analytics', icon: BarChart3 },
-    { to: '/admin/subscriptions', label: 'Plans & Pricing', icon: CreditCard },
-    { to: '/admin/payments', label: 'Manual Payments', icon: FileText },
-    { to: '/admin/tickets', label: 'Support Tickets', icon: LifeBuoy },
-    { to: '/admin/backups', label: 'Database Backups', icon: Database },
-    { to: '/admin/audit', label: 'Audit Trail', icon: Activity },
+  const allLinks = [
+    { to: '/admin/overview', label: 'Overview', icon: LayoutDashboard, resellerAllowed: true },
+    { to: '/admin/announcements', label: 'Dynamic Announcements', icon: Megaphone, resellerAllowed: false },
+    { to: '/admin/distribution', label: 'API Sales & Delivery', icon: Share2, resellerAllowed: true },
+    { to: '/admin/response-studio', label: 'API Response Studio', icon: Sliders, resellerAllowed: false },
+    { to: '/admin/apis', label: 'API Catalog & Endpoints', icon: Layers, resellerAllowed: false },
+    { to: '/admin/customers', label: 'Client Management', icon: Users, resellerAllowed: true },
+    { to: '/admin/maintenance', label: 'Maintenance Control', icon: AlertTriangle, resellerAllowed: false },
+    { to: '/admin/security', label: 'Security & Live Monitor', icon: ShieldAlert, resellerAllowed: false },
+    { to: '/admin/hosting', label: 'App Hosting & Deploy', icon: Server, resellerAllowed: false },
+    { to: '/admin/logs', label: 'Gateway Logs', icon: History, resellerAllowed: false },
+    { to: '/admin/health', label: 'Health Telemetry', icon: HeartPulse, resellerAllowed: false },
+    { to: '/admin/system', label: 'System Monitor', icon: Cpu, resellerAllowed: false },
+    { to: '/admin/analytics', label: 'Traffic Analytics', icon: BarChart3, resellerAllowed: false },
+    { to: '/admin/subscriptions', label: 'Plans & Pricing', icon: CreditCard, resellerAllowed: false },
+    { to: '/admin/payments', label: 'Billing & Payments', icon: FileText, resellerAllowed: true },
+    { to: '/admin/tickets', label: 'Support Tickets', icon: LifeBuoy, resellerAllowed: false },
+    { to: '/admin/backups', label: 'Database Backups', icon: Database, resellerAllowed: false },
+    { to: '/admin/audit', label: 'Audit Trail', icon: Activity, resellerAllowed: false },
   ];
+  const links = role === 'reseller' ? allLinks.filter((l) => l.resellerAllowed) : allLinks;
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-[#050508] border-r-2 border-[#1F1930] font-mono select-none">

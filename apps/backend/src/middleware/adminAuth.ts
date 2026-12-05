@@ -80,3 +80,10 @@ export async function requireAdminAuth(req: AuthenticatedAdminRequest, res: Resp
     next(err);
   }
 }
+
+export function requireSuperAdmin(req: AuthenticatedAdminRequest, _res: Response, next: NextFunction) {
+  if (!req.admin || (req.admin.role !== 'super_admin' && req.admin.role !== 'admin')) {
+    return next(new ForbiddenError('Super Administrator clearance required for this operation', 'SUPER_ADMIN_REQUIRED'));
+  }
+  next();
+}

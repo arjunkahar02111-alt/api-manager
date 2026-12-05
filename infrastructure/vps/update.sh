@@ -29,13 +29,20 @@ if [[ -d "${APP_DIR}" ]]; then
     cd "${APP_DIR}"
 fi
 
-# 1. Pull Git Repository Updates if Git is present
+# 1. Pull Git Repository Updates (with IPv4 + curl tarball fallback if git fetch stalls)
 if [[ -d .git ]]; then
     log_info "Fetching latest source code from git repository..."
-    git fetch --all
-    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-    git reset --hard "origin/${CURRENT_BRANCH}"
-    log_success "Source code updated to latest commit on branch ${CURRENT_BRANCH}."
+    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+    if GIT_TERMINAL_PROMPT=0 timeout 25 git fetch -4 --all; then
+        git reset --hard "origin/${CURRENT_BRANCH}"
+        log_success "Source code updated to latest commit on branch ${CURRENT_BRANCH}."
+    else
+        log_warn "git fetch stalled or failed; falling back to GitHub HTTPS archive..."
+        curl -4 -fSL --max-time 30 "https://github.com/arjunkahar02111-alt/api-manager/archive/refs/heads/${CURRENT_BRANCH}.tar.gz" -o /tmp/api-manager-update.tar.gz
+        tar -xzf /tmp/api-manager-update.tar.gz --strip-components=1 -C .
+        rm -f /tmp/api-manager-update.tar.gz
+        log_success "Source code synchronized via GitHub archive."
+    fi
 else
     log_info "No .git repository directory found. Recompiling existing codebase in place."
 fi

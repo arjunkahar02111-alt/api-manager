@@ -28,4 +28,6 @@ export * from './Alert.js';
 export * from './ResponseConfig.js';
 export * from './AutomationAuditLog.js';
 export * from './DeveloperProfile.js';
+export * from './WalletTransaction.js';
+export * from './PaymentOrder.js';
 

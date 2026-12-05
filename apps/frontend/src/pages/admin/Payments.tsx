@@ -2,13 +2,19 @@ import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../../services/api';
 import { Badge } from '../../components/Badge';
 import { Modal } from '../../components/Modal';
-import { CheckCircle2, XCircle, FileText, Plus } from 'lucide-react';
+import { CheckCircle2, XCircle, FileText, Plus, Wallet, Link2 } from 'lucide-react';
 
 export const AdminPayments: React.FC = () => {
   const [payments, setPayments] = useState<any[]>([]);
+  const [orders, setOrders] = useState<any[]>([]);
+  const [transactions, setTransactions] = useState<any[]>([]);
+  const [customers, setCustomers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedPayment, setSelectedPayment] = useState<any | null>(null);
   const [extendDays, setExtendDays] = useState(30);
+  const [walletForm, setWalletForm] = useState({ customerId: '', amount: 500, type: 'credit', description: 'Wallet top-up' });
+  const [orderForm, setOrderForm] = useState({ customerId: '', amount: 499, currency: 'INR', purpose: 'wallet_topup', extendDays: 30 });
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   useEffect(() => {
     fetchPayments();
@@ -16,9 +22,49 @@ export const AdminPayments: React.FC = () => {
 
   const fetchPayments = async () => {
     setLoading(true);
-    const res = await apiRequest('/api/v1/admin/payments', {}, 'admin');
-    if (res.success) setPayments(res.data || []);
+    const [payRes, ordRes, txRes, custRes] = await Promise.all([
+      apiRequest('/api/v1/admin/payments', {}, 'admin'),
+      apiRequest('/api/v1/admin/billing/orders', {}, 'admin'),
+      apiRequest('/api/v1/admin/billing/transactions', {}, 'admin'),
+      apiRequest('/api/v1/admin/customers?limit=100', {}, 'admin'),
+    ]);
+    if (payRes.success) setPayments(payRes.data || []);
+    if (ordRes.success) setOrders(ordRes.data || []);
+    if (txRes.success) setTransactions(txRes.data || []);
+    if (custRes.success) {
+      const list = custRes.data || [];
+      setCustomers(list);
+      if (list[0] && !walletForm.customerId) {
+        setWalletForm((f) => ({ ...f, customerId: list[0]._id }));
+        setOrderForm((f) => ({ ...f, customerId: list[0]._id }));
+      }
+    }
     setLoading(false);
+  };
+
+  const handleWalletAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!walletForm.customerId) return;
+    setActionMsg(null);
+    const res = await apiRequest(
+      `/api/v1/admin/billing/customers/${walletForm.customerId}/wallet`,
+      { method: 'POST', body: JSON.stringify({ amount: Number(walletForm.amount), type: walletForm.type, description: walletForm.description }) },
+      'admin'
+    );
+    setActionMsg(res.success ? `Wallet updated! New balance: ${res.data?.customer?.walletBalance}` : res.error?.message || 'Failed');
+    fetchPayments();
+  };
+
+  const handleCreateOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionMsg(null);
+    const res = await apiRequest(
+      '/api/v1/admin/billing/orders',
+      { method: 'POST', body: JSON.stringify({ ...orderForm, amount: Number(orderForm.amount), extendDays: Number(orderForm.extendDays) }) },
+      'admin'
+    );
+    setActionMsg(res.success ? `Order ${res.data?.orderId} created${res.data?.paymentLinkUrl ? `: ${res.data.paymentLinkUrl}` : ''}` : res.error?.message || 'Failed');
+    fetchPayments();
   };
 
   const handleVerify = async (status: 'verified' | 'rejected') => {
@@ -143,6 +189,129 @@ export const AdminPayments: React.FC = () => {
           </div>
         </div>
       </Modal>
+
+      {/* Automated Wallet Credits & Razorpay / Webhook Payment Links */}
+      {actionMsg && (
+        <div className="p-3 bg-[#100D17] border border-[#A020F0]/50 text-xs font-mono text-purple-200">
+          {actionMsg}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 font-mono">
+        <form onSubmit={handleWalletAdjust} className="bg-[#100D17] border border-[#2A1A4A] p-5 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
+            <Wallet className="w-4 h-4 text-[#A020F0]" /> Client Wallet Credit / Debit
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <select
+              value={walletForm.customerId}
+              onChange={(e) => setWalletForm({ ...walletForm, customerId: e.target.value })}
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            >
+              {customers.map((c) => (
+                <option key={c._id} value={c._id}>
+                  {c.username} ({c.currency || 'INR'} {c.walletBalance ?? 0})
+                </option>
+              ))}
+            </select>
+            <select
+              value={walletForm.type}
+              onChange={(e) => setWalletForm({ ...walletForm, type: e.target.value })}
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            >
+              <option value="credit">Credit (+)</option>
+              <option value="debit">Debit (-)</option>
+              <option value="refund">Refund (+)</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <input
+              type="number"
+              min="1"
+              step="0.01"
+              value={walletForm.amount}
+              onChange={(e) => setWalletForm({ ...walletForm, amount: Number(e.target.value) })}
+              placeholder="Amount"
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            />
+            <input
+              type="text"
+              value={walletForm.description}
+              onChange={(e) => setWalletForm({ ...walletForm, description: e.target.value })}
+              placeholder="Description"
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            />
+          </div>
+          <button type="submit" className="px-4 py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase">
+            Apply Wallet Adjustment
+          </button>
+        </form>
+
+        <form onSubmit={handleCreateOrder} className="bg-[#100D17] border border-[#2A1A4A] p-5 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
+            <Link2 className="w-4 h-4 text-[#A020F0]" /> Generate Razorpay / Automated Payment Link
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            <select
+              value={orderForm.customerId}
+              onChange={(e) => setOrderForm({ ...orderForm, customerId: e.target.value })}
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            >
+              {customers.map((c) => (
+                <option key={c._id} value={c._id}>
+                  {c.username}
+                </option>
+              ))}
+            </select>
+            <select
+              value={orderForm.purpose}
+              onChange={(e) => setOrderForm({ ...orderForm, purpose: e.target.value })}
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            >
+              <option value="wallet_topup">Wallet Top-up</option>
+              <option value="plan_renewal">Plan Renewal</option>
+              <option value="new_key_provision">Provision New Key</option>
+            </select>
+            <input
+              type="number"
+              min="1"
+              value={orderForm.amount}
+              onChange={(e) => setOrderForm({ ...orderForm, amount: Number(e.target.value) })}
+              placeholder="Amount (INR)"
+              className="bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-white"
+            />
+          </div>
+          <button type="submit" className="px-4 py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase">
+            Create Payment Order / Link
+          </button>
+          {orders.length > 0 && (
+            <div className="text-[11px] text-[#A39BAD] pt-2 border-t border-[#1F1930] space-y-1 max-h-28 overflow-y-auto">
+              {orders.slice(0, 4).map((o) => (
+                <div key={o._id} className="flex justify-between">
+                  <span>{o.orderId} ({o.purpose})</span>
+                  <span className="text-white">{o.currency} {o.amount} — {o.status}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </form>
+      </div>
+
+      {transactions.length > 0 && (
+        <div className="bg-[#100D17] border border-[#2A1A4A] p-5 font-mono space-y-3">
+          <div className="text-xs font-bold text-white uppercase tracking-wider">Recent Wallet Ledger</div>
+          <div className="divide-y divide-[#1F1930] text-xs max-h-56 overflow-y-auto">
+            {transactions.slice(0, 12).map((tx) => (
+              <div key={tx._id} className="py-2 flex justify-between gap-4">
+                <span className="text-[#A39BAD]">{tx.description}</span>
+                <span className={tx.type === 'debit' ? 'text-rose-400' : 'text-emerald-400'}>
+                  {tx.type === 'debit' ? '-' : '+'}{tx.currency} {tx.amount} (Bal: {tx.balanceAfter})
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

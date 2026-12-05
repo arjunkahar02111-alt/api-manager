@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../../services/api';
 import { useUI } from '../../context/UIContext';
+import { IntegrationsAndResellersPanel } from '../../components/IntegrationsAndResellersPanel';
 import {
   Cpu,
   RefreshCw,
@@ -647,6 +648,9 @@ export const AdminSystem: React.FC = () => {
           </form>
         )}
       </div>
+
+      {/* Telegram Bot, Razorpay & White-Label Resellers */}
+      <IntegrationsAndResellersPanel />
     </div>
   );
 };

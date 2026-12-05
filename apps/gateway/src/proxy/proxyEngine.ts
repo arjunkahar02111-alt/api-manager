@@ -6,6 +6,7 @@ import { RouteConfig } from '../routing/routeResolver.js';
 import { validateUpstreamUrl } from '../security/ssrfGuard.js';
 import { UpstreamError, decryptSecret, ResponseSanitizer, extractUpstreamQuota, buildGatewayErrorResponse, formatExpiryDate } from '@arjun/shared';
 import { ResponseCacheManager } from '../cache/responseCacheManager.js';
+import { UpstreamResilience } from './upstreamResilience.js';
 import type { Redis } from 'ioredis';
 
 // Hop-by-hop and transport headers that must never be forwarded
@@ -242,7 +243,10 @@ export class ProxyEngine {
           const rawStr = Buffer.isBuffer(cacheBody) ? cacheBody.toString('utf-8') : String(cacheBody);
           if (rawStr.trim().startsWith('{') || rawStr.trim().startsWith('[')) {
             const parsed = JSON.parse(rawStr);
-            const rebranded = ResponseSanitizer.cleanAndRebrand(parsed, clientMeta, duration, true);
+            let rebranded = ResponseSanitizer.cleanAndRebrand(parsed, clientMeta, duration, true);
+            if (route.responseTransform?.enabled) {
+              rebranded = ResponseSanitizer.applyTransform(rebranded, route.responseTransform);
+            }
             cacheBody = JSON.stringify(rebranded, null, 2);
           }
         } catch {}
@@ -408,7 +412,7 @@ export class ProxyEngine {
       }
     }
 
-    // 2. Decrypt Provider Secret if configured
+    // 2. Decrypt Provider Secret (with optional key pool rotation)
     let decryptedSecret: string | undefined = undefined;
     if (route.authConfig?.encryptedCredential) {
       try {
@@ -417,6 +421,7 @@ export class ProxyEngine {
         console.warn('[ProxyEngine] Failed to decrypt provider credential:', err.message);
       }
     }
+    decryptedSecret = UpstreamResilience.selectCredential(route, 0, decryptedSecret);
 
     // 3. Universal Parameter Mapping Engine
     const parameterMappings = route.parameterMappings || [];
@@ -912,20 +917,102 @@ export class ProxyEngine {
 
     let responseBytes = 0;
     let upstreamStatus = 502;
-    const abortController = new AbortController();
     const timeoutMs = route.timeoutMs || 30000;
-    const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
+    const candidates = UpstreamResilience.buildCandidateTargets(route, targetUrl, subPath);
+    const poolCount = Math.max(1, (route.upstreamKeyPool || []).filter((k) => k?.enabled).length);
+    let lastError: any = null;
+    let attempts = 0;
+    let usedBackup = false;
+
+    const applyPoolSecretToTarget = (u: URL, hdrs: Record<string, string>, secret?: string) => {
+      if (!secret || !route.authConfig) return;
+      const { type, paramName } = route.authConfig;
+      if (type === 'api_key_query' && paramName) {
+        u.searchParams.set(paramName, secret);
+      } else if (type === 'api_key_header') {
+        hdrs[(paramName || 'x-api-key').toLowerCase()] = secret;
+      } else if (type === 'bearer_token') {
+        hdrs['authorization'] = `Bearer ${secret}`;
+      } else if (type === 'basic_auth') {
+        hdrs['authorization'] = `Basic ${Buffer.from(secret).toString('base64')}`;
+      } else if (type === 'custom_header' && paramName) {
+        hdrs[paramName.toLowerCase()] = secret;
+      }
+    };
 
     try {
-      console.log(`[ProxyEngine] Dispatching to upstream [${upstreamMethod}]: ${targetUrl}`);
-      const { statusCode, headers, body } = await request(targetUrl, {
-        method: upstreamMethod as any,
-        headers: forwardedHeaders,
-        body: requestBody,
-        signal: abortController.signal,
-      });
+      let winningResponse: { statusCode: number; headers: any; rawBuffer: Buffer } | null = null;
 
+      for (const candidate of candidates) {
+        if (await UpstreamResilience.isCircuitOpen(candidate.baseUrl, route, redis)) {
+          console.warn(`[ProxyEngine] Circuit OPEN for ${candidate.baseUrl}, skipping to next upstream.`);
+          continue;
+        }
+
+        await validateUpstreamUrl(candidate.targetUrl);
+
+        for (let keyAttempt = 0; keyAttempt < poolCount; keyAttempt++) {
+          attempts += 1;
+          const attemptUrlObj = new URL(candidate.targetUrl);
+          const attemptHeaders = { ...forwardedHeaders };
+          if (keyAttempt > 0) {
+            const rotatedSecret = UpstreamResilience.selectCredential(route, keyAttempt, decryptedSecret);
+            applyPoolSecretToTarget(attemptUrlObj, attemptHeaders, rotatedSecret);
+          }
+
+          const abortController = new AbortController();
+          const timeoutId = setTimeout(() => abortController.abort(), timeoutMs);
+          try {
+            console.log(`[ProxyEngine] Dispatching to upstream [${upstreamMethod}] (attempt ${attempts}): ${attemptUrlObj.toString()}`);
+            const { statusCode, headers, body } = await request(attemptUrlObj.toString(), {
+              method: upstreamMethod as any,
+              headers: attemptHeaders,
+              body: requestBody,
+              signal: abortController.signal,
+            });
+
+            const chunks: Buffer[] = [];
+            for await (const chunk of body) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            }
+            clearTimeout(timeoutId);
+            const rawBuffer = Buffer.concat(chunks);
+
+            // Retry with next pool key if auth/rate-limited by upstream and more pool keys exist
+            if ((statusCode === 401 || statusCode === 403 || statusCode === 429) && keyAttempt < poolCount - 1) {
+              continue;
+            }
+
+            // Failover to backup upstream on 5xx if backup targets exist
+            if (statusCode >= 500 && candidate !== candidates[candidates.length - 1]) {
+              await UpstreamResilience.recordFailure(candidate.baseUrl, route, redis);
+              lastError = new Error(`Upstream returned HTTP ${statusCode}`);
+              break;
+            }
+
+            await UpstreamResilience.recordSuccess(candidate.baseUrl, redis);
+            usedBackup = candidate.isBackup;
+            winningResponse = { statusCode, headers, rawBuffer };
+            break;
+          } catch (attemptErr: any) {
+            clearTimeout(timeoutId);
+            lastError = attemptErr;
+            await UpstreamResilience.recordFailure(candidate.baseUrl, route, redis);
+            break; // Move to next backup candidate
+          }
+        }
+
+        if (winningResponse) break;
+      }
+
+      if (!winningResponse) {
+        throw lastError || new Error('All configured upstream endpoints are unavailable or circuit-open.');
+      }
+
+      const { statusCode, headers, rawBuffer } = winningResponse;
       upstreamStatus = statusCode;
+      if (usedBackup) res.setHeader('X-Upstream-Failover', 'true');
+      if (attempts > 1) res.setHeader('X-Upstream-Attempts', String(attempts));
 
       // Copy permitted response headers, stripping transport and encoding headers
       for (const [key, value] of Object.entries(headers)) {
@@ -938,15 +1025,6 @@ export class ProxyEngine {
           res.setHeader(key, value);
         }
       }
-
-      // Collect raw response chunks safely
-      const chunks: Buffer[] = [];
-      for await (const chunk of body) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      clearTimeout(timeoutId);
-
-      const rawBuffer = Buffer.concat(chunks);
       const contentEncoding = (headers['content-encoding'] || headers['Content-Encoding']) as
         | string
         | string[]
@@ -1003,8 +1081,11 @@ export class ProxyEngine {
               }
             }
 
-            // Clean foreign credits and real upstream limits, and inject the calling client's plan!
-            const cleaned = ResponseSanitizer.cleanAndRebrand(json, clientMeta, duration, false);
+            // Clean foreign credits and real upstream limits, apply visual transform rules, and inject client plan!
+            let cleaned = ResponseSanitizer.cleanAndRebrand(json, clientMeta, duration, false);
+            if (route.responseTransform?.enabled) {
+              cleaned = ResponseSanitizer.applyTransform(cleaned, route.responseTransform);
+            }
             finalBody = JSON.stringify(cleaned, null, 2);
             res.setHeader('content-type', 'application/json; charset=utf-8');
           }
@@ -1047,7 +1128,6 @@ export class ProxyEngine {
         upstreamStatus,
       };
     } catch (err: any) {
-      clearTimeout(timeoutId);
       console.error('[ProxyEngine] Upstream error occurred:', err);
       const durationMs = Date.now() - start;
       if (err.name === 'AbortError' || err.name === 'TimeoutError') {
@@ -1090,5 +1170,51 @@ export class ProxyEngine {
         upstreamStatus: 502,
       };
     }
+  }
+
+  /**
+   * Serves deterministic sandbox response for arjun_test_... keys without contacting upstream providers.
+   */
+  static serveSandboxResponse(
+    res: Response,
+    route: RouteConfig,
+    clientMeta?: ClientResponseMetadata,
+    startMs = Date.now()
+  ): ProxyResult {
+    const duration = Date.now() - startMs;
+    const basePayload =
+      route.sampleResponse && typeof route.sampleResponse === 'object'
+        ? JSON.parse(JSON.stringify(route.sampleResponse))
+        : {
+            success: true,
+            message: `Sandbox mock response for ${route.name} (${route.gatewayPath})`,
+            data: { sample: true, route: route.slug },
+          };
+
+    let rebranded = ResponseSanitizer.cleanAndRebrand(basePayload, clientMeta, duration, false);
+    if (route.responseTransform?.enabled) {
+      rebranded = ResponseSanitizer.applyTransform(rebranded, route.responseTransform);
+    }
+    if (rebranded && typeof rebranded === 'object' && !Array.isArray(rebranded)) {
+      rebranded.sandbox = true;
+    }
+
+    const bodyStr = JSON.stringify(rebranded, null, 2);
+    res.setHeader('X-Sandbox', 'true');
+    res.setHeader('X-Developer', clientMeta?.developerTag || 'arjunkahar');
+    if (clientMeta?.reqLeft !== undefined) res.setHeader('X-RateLimit-Remaining', String(clientMeta.reqLeft));
+    if (clientMeta?.reqTotal !== undefined) res.setHeader('X-RateLimit-Limit', String(clientMeta.reqTotal));
+    if (clientMeta?.expiresAt) res.setHeader('X-Expiry-Date', formatExpiryDate(clientMeta.expiresAt));
+    res.setHeader('X-Response-Time', `${duration}ms`);
+    res.setHeader('content-type', 'application/json; charset=utf-8');
+    res.status(200).send(bodyStr);
+
+    return {
+      statusCode: 200,
+      durationMs: duration,
+      requestBytes: 0,
+      responseBytes: Buffer.byteLength(bodyStr),
+      upstreamStatus: 200,
+    };
   }
 }

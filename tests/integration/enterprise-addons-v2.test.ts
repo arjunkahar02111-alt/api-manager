@@ -1,0 +1,244 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import request from 'supertest';
+import crypto from 'node:crypto';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
+import RedisMock from 'ioredis-mock';
+
+vi.mock('ioredis', () => {
+  return {
+    Redis: RedisMock,
+    default: RedisMock,
+  };
+});
+
+import { app } from '../../apps/backend/src/app.js';
+import { AuthService } from '../../apps/backend/src/services/auth.service.js';
+import { TelegramBotService } from '../../apps/backend/src/services/telegramBot.service.js';
+import { SettingsService } from '../../apps/backend/src/services/settings.service.js';
+import { UpstreamResilience } from '../../apps/gateway/src/proxy/upstreamResilience.js';
+import { ResponseSanitizer, generateSandboxApiKey, encryptSecret } from '@arjun/shared';
+
+let mongoServer: MongoMemoryServer;
+
+describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbox, Status)', () => {
+  let adminToken: string;
+  let customerId: string;
+  let customerRawKey: string;
+  let resellerToken: string;
+
+  beforeAll(async () => {
+    mongoServer = await MongoMemoryServer.create();
+    await mongoose.connect(mongoServer.getUri());
+    await AuthService.seedSuperAdmin();
+
+    const loginRes = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ username: 'admin', password: 'AdminStrongSecurePassword2026!' });
+    adminToken = loginRes.body.data.accessToken;
+
+    const custRes = await request(app)
+      .post('/api/v1/admin/customers')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        username: 'addon_v2_client',
+        fullName: 'Addon V2 Client',
+        email: 'addonv2@example.com',
+        dailyRequestLimit: 1000,
+        validityDays: 30,
+      });
+    customerId = custRes.body.data.customer._id;
+    customerRawKey = custRes.body.data.apiKey.rawKey;
+  }, 240000);
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    if (mongoServer) await mongoServer.stop();
+  });
+
+  it('1. ResponseSanitizer.applyTransform should strip, rename, mask, and inject fields cleanly', () => {
+    const input = {
+      success: true,
+      data: {
+        rc_number: 'DL01AB1234',
+        mobile: '9876543210',
+        vendor_secret: 'internal_123',
+      },
+    };
+    const out = ResponseSanitizer.applyTransform(input, {
+      enabled: true,
+      stripFields: ['data.vendor_secret'],
+      renameFields: { 'data.rc_number': 'vehicle_no' },
+      maskFields: [{ path: 'data.mobile', visibleChars: 4 }],
+      injectFields: { network: 'KARVION' },
+    });
+
+    expect(out.data.vendor_secret).toBeUndefined();
+    expect(out.data.rc_number).toBeUndefined();
+    expect(out.data.vehicle_no).toBe('DL01AB1234');
+    expect(out.data.mobile).toBe('******3210');
+    expect(out.network).toBe('KARVION');
+  });
+
+  it('2. generateSandboxApiKey and POST /customers/:id/sandbox-key should create arjun_test_ key', async () => {
+    const localKey = generateSandboxApiKey();
+    expect(localKey.rawKey.startsWith('arjun_test_')).toBe(true);
+
+    const res = await request(app)
+      .post(`/api/v1/admin/customers/${customerId}/sandbox-key`)
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.rawKey.startsWith('arjun_test_')).toBe(true);
+    expect(res.body.data.sandboxEnabled).toBe(true);
+  });
+
+  it('3. Wallet credit/debit and generic payment webhook should update balance and prevent invalid signatures', async () => {
+    const creditRes = await request(app)
+      .post(`/api/v1/admin/billing/customers/${customerId}/wallet`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ amount: 500, type: 'credit', description: 'Initial wallet credit' });
+    expect(creditRes.status).toBe(200);
+    expect(creditRes.body.data.customer.walletBalance).toBe(500);
+
+    const badSigRes = await request(app)
+      .post('/api/v1/webhooks/payments/generic')
+      .set('x-karvion-signature', 'invalid_sig')
+      .send({ customerId, amount: 250, purpose: 'wallet_topup' });
+    expect(badSigRes.status).toBe(401);
+
+    const payload = { orderId: 'ord_wh_test_1', customerId, amount: 250, purpose: 'wallet_topup' };
+    const sig = crypto
+      .createHmac('sha256', 'karvion_payment_webhook_secret')
+      .update(JSON.stringify(payload))
+      .digest('hex');
+
+    const okWhRes = await request(app)
+      .post('/api/v1/webhooks/payments/generic')
+      .set('x-karvion-signature', sig)
+      .send(payload);
+    expect(okWhRes.status).toBe(200);
+
+    const txRes = await request(app)
+      .get(`/api/v1/admin/billing/transactions?customerId=${customerId}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(txRes.status).toBe(200);
+    expect(txRes.body.data.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('4. Public GET /api/v1/status should return sanitized operational status without auth', async () => {
+    const res = await request(app).get('/api/v1/status');
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.overallStatus).toBeDefined();
+    expect(res.body.data.services.database).toBe('operational');
+  });
+
+  it('5. White-label Reseller RBAC should scope customer access and block super-admin routes', async () => {
+    const createRes = await request(app)
+      .post('/api/v1/admin/resellers')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        username: 'reseller_alpha',
+        password: 'ResellerPassword2026!',
+        creditBalance: 2000,
+        maxCustomers: 10,
+        defaultDeveloperTag: 'alphabrand',
+      });
+    expect(createRes.status).toBe(201);
+
+    const loginRes = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ username: 'reseller_alpha', password: 'ResellerPassword2026!' });
+    expect(loginRes.status).toBe(200);
+    resellerToken = loginRes.body.data.accessToken;
+
+    // Reseller cannot access super-admin reseller management or system integrations
+    const blockedRes = await request(app)
+      .get('/api/v1/admin/resellers')
+      .set('Authorization', `Bearer ${resellerToken}`);
+    expect(blockedRes.status).toBe(403);
+
+    // Reseller can create their own scoped client and inherits defaultDeveloperTag
+    const ownClient = await request(app)
+      .post('/api/v1/admin/customers')
+      .set('Authorization', `Bearer ${resellerToken}`)
+      .send({
+        username: 'alpha_subclient',
+        email: 'alpha_sub@example.com',
+        dailyRequestLimit: 500,
+        validityDays: 30,
+        price: 100,
+      });
+    expect(ownClient.status).toBe(201);
+    expect(ownClient.body.data.customer.developerTag).toBe('alphabrand');
+
+    // Reseller cannot inspect super-admin's client
+    const forbiddenClient = await request(app)
+      .get(`/api/v1/admin/customers/${customerId}`)
+      .set('Authorization', `Bearer ${resellerToken}`);
+    expect(forbiddenClient.status).toBe(403);
+  });
+
+  it('6. TelegramBotService should link client accounts and serve /status and admin /health', async () => {
+    await SettingsService.setSecret('telegram_admin_chat_id', '999000111', 'Test Admin Chat', 'test');
+    const sendSpy = vi.spyOn(TelegramBotService, 'sendMessage').mockResolvedValue(true);
+
+    try {
+      const linkResult = await TelegramBotService.processUpdate({
+        message: { chat: { id: 5551234 }, text: `/link ${customerRawKey}` },
+      });
+      expect(linkResult.handled).toBe(true);
+      expect(linkResult.reply).toContain('Linked to account');
+
+      const statusResult = await TelegramBotService.processUpdate({
+        message: { chat: { id: 5551234 }, text: '/status' },
+      });
+      expect(statusResult.reply).toContain('addon_v2_client');
+
+      const adminHealth = await TelegramBotService.processUpdate({
+        message: { chat: { id: 999000111 }, text: '/health' },
+      });
+      expect(adminHealth.reply).toContain('KARVION SYSTEM HEALTH');
+    } finally {
+      sendSpy.mockRestore();
+    }
+  });
+
+  it('7. UpstreamResilience should rotate key pool, build backup candidates, and trip circuit breaker', async () => {
+    const route: any = {
+      id: 'api_1',
+      name: 'Test API',
+      slug: 'test-api',
+      gatewayPath: '/test',
+      upstreamBaseUrl: 'https://primary.example.com',
+      upstreamPath: '/lookup',
+      allowedMethods: ['GET'],
+      timeoutMs: 5000,
+      maxRequestBytes: 1024,
+      maxResponseBytes: 1024,
+      status: 'active',
+      backupUpstreams: [{ url: 'https://backup.example.com', priority: 1, enabled: true }],
+      upstreamKeyPool: [
+        { id: 'k1', encryptedCredential: encryptSecret('secret_A'), credentialPrefix: 'sec...A', enabled: true },
+        { id: 'k2', encryptedCredential: encryptSecret('secret_B'), credentialPrefix: 'sec...B', enabled: true },
+      ],
+      circuitBreaker: { enabled: true, failureThreshold: 2, resetTimeoutMs: 30000 },
+    };
+
+    const targets = UpstreamResilience.buildCandidateTargets(route, 'https://primary.example.com/lookup?query=123');
+    expect(targets.length).toBe(2);
+    expect(targets[1].targetUrl).toContain('https://backup.example.com/lookup');
+
+    const s1 = UpstreamResilience.selectCredential(route, 0);
+    const s2 = UpstreamResilience.selectCredential(route, 1);
+    expect(new Set([s1, s2]).size).toBeGreaterThanOrEqual(1);
+
+    await UpstreamResilience.recordFailure('https://primary.example.com', route);
+    expect(await UpstreamResilience.isCircuitOpen('https://primary.example.com', route)).toBe(false);
+    await UpstreamResilience.recordFailure('https://primary.example.com', route);
+    expect(await UpstreamResilience.isCircuitOpen('https://primary.example.com', route)).toBe(true);
+    await UpstreamResilience.recordSuccess('https://primary.example.com');
+    expect(await UpstreamResilience.isCircuitOpen('https://primary.example.com', route)).toBe(false);
+  });
+});

@@ -22,6 +22,13 @@ export interface AuthenticatedCustomerContext {
   ipLockStrict: boolean;
   autoBanOnKeySharing: boolean;
   keySharingViolations?: number;
+  isSandbox?: boolean;
+  walletBalance: number;
+  billingMode: 'quota' | 'wallet' | 'hybrid';
+  currency: string;
+  allowedCountries?: string[];
+  blockedCountries?: string[];
+  blockVpnDatacenter?: boolean;
 }
 
 export class KeyValidator {
@@ -93,18 +100,34 @@ export class KeyValidator {
       throw new Error('Database connection not established');
     }
 
-    const keyRecord = await db.collection('api_keys').findOne({ keyHash });
-    if (!keyRecord) {
-      throw new UnauthorizedError('Invalid API key provided', 'INVALID_API_KEY');
-    }
+    const isSandboxKey = rawKey.trim().startsWith('arjun_test_');
+    let customer: any = null;
+    let resolvedKeyPrefix = '';
 
-    if (keyRecord.status !== 'active') {
-      throw new ForbiddenError(`API key is ${keyRecord.status}`, 'KEY_INACTIVE');
-    }
+    if (isSandboxKey) {
+      customer = await db.collection('customers').findOne({ sandboxKeyHash: keyHash });
+      if (!customer) {
+        throw new UnauthorizedError('Invalid sandbox API key provided', 'INVALID_API_KEY');
+      }
+      if (!customer.sandboxEnabled) {
+        throw new ForbiddenError('Sandbox API key is disabled for this account', 'KEY_INACTIVE');
+      }
+      resolvedKeyPrefix = customer.sandboxKeyPrefix || rawKey.substring(0, 16);
+    } else {
+      const keyRecord = await db.collection('api_keys').findOne({ keyHash });
+      if (!keyRecord) {
+        throw new UnauthorizedError('Invalid API key provided', 'INVALID_API_KEY');
+      }
 
-    const customer = await db.collection('customers').findOne({ _id: keyRecord.customerId });
-    if (!customer) {
-      throw new UnauthorizedError('Customer account not found', 'CUSTOMER_NOT_FOUND');
+      if (keyRecord.status !== 'active') {
+        throw new ForbiddenError(`API key is ${keyRecord.status}`, 'KEY_INACTIVE');
+      }
+
+      customer = await db.collection('customers').findOne({ _id: keyRecord.customerId });
+      if (!customer) {
+        throw new UnauthorizedError('Customer account not found', 'CUSTOMER_NOT_FOUND');
+      }
+      resolvedKeyPrefix = keyRecord.keyPrefix;
     }
 
     const customerContext: AuthenticatedCustomerContext = {
@@ -119,13 +142,20 @@ export class KeyValidator {
       maxBandwidthBytes: customer.maxBandwidthBytes ?? 1073741824,
       allowedApis: customer.allowedApis || ['*'],
       allowedIps: customer.allowedIps || [],
-      keyPrefix: keyRecord.keyPrefix,
+      keyPrefix: resolvedKeyPrefix,
       developerTag: customer.developerTag || 'arjunkahar',
       keyHash,
       boundIp: customer.boundIp || undefined,
       ipLockStrict: customer.ipLockStrict !== false,
       autoBanOnKeySharing: customer.autoBanOnKeySharing !== false,
       keySharingViolations: customer.keySharingViolations || 0,
+      isSandbox: isSandboxKey,
+      walletBalance: customer.walletBalance ?? 0,
+      billingMode: customer.billingMode || 'quota',
+      currency: customer.currency || 'INR',
+      allowedCountries: customer.allowedCountries || [],
+      blockedCountries: customer.blockedCountries || [],
+      blockVpnDatacenter: Boolean(customer.blockVpnDatacenter),
     };
 
     this.verifyCustomerStatus(customerContext);

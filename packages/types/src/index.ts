@@ -2,7 +2,7 @@
  * ARJUN API MANAGER — Enterprise Shared Type Definitions
  */
 
-export type Role = 'super_admin' | 'admin';
+export type Role = 'super_admin' | 'admin' | 'reseller';
 
 export type CustomerStatus = 'active' | 'suspended' | 'expired' | 'deleted';
 
@@ -39,11 +39,20 @@ export type WebhookEventType =
   | 'account.suspended'
   | 'account.reactivated';
 
+export interface ResellerConfig {
+  creditBalance: number;
+  maxCustomers: number;
+  defaultDeveloperTag: string;
+  allowedApiIds: string[];
+  commissionPercent?: number;
+}
+
 export interface IAdministrator {
   _id: string;
   username: string;
   passwordHash: string;
   role: Role;
+  resellerConfig?: ResellerConfig;
   totpEnabled: boolean;
   totpSecretEncrypted?: string;
   backupCodesHashed?: string[];
@@ -97,6 +106,16 @@ export interface ICustomer {
   maxKeys?: number;
   tags: string[];
   developerTag?: string;
+  resellerId?: string;
+  walletBalance?: number;
+  billingMode?: 'quota' | 'wallet' | 'hybrid';
+  sandboxKeyHash?: string;
+  sandboxKeyPrefix?: string;
+  sandboxEnabled?: boolean;
+  allowedCountries?: string[];
+  blockedCountries?: string[];
+  blockVpnDatacenter?: boolean;
+  telegramChatId?: string;
   price?: number;
   currency?: string;
   expiresAt: Date;
@@ -177,8 +196,49 @@ export interface IApiCatalog {
     expiry?: string;
     lastSyncedAt?: Date | string;
   };
+  backupUpstreams?: BackupUpstreamConfig[];
+  upstreamKeyPool?: UpstreamKeyPoolEntry[];
+  circuitBreaker?: CircuitBreakerConfig;
+  pricePerCall?: number;
+  responseTransform?: ResponseTransformConfig;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface BackupUpstreamConfig {
+  url: string;
+  path?: string;
+  priority: number;
+  weight?: number;
+  enabled: boolean;
+}
+
+export interface UpstreamKeyPoolEntry {
+  id: string;
+  label?: string;
+  encryptedCredential: string;
+  credentialPrefix: string;
+  enabled: boolean;
+  weight?: number;
+}
+
+export interface CircuitBreakerConfig {
+  enabled: boolean;
+  failureThreshold: number;
+  resetTimeoutMs: number;
+}
+
+export interface ResponseTransformMaskRule {
+  path: string;
+  visibleChars?: number;
+}
+
+export interface ResponseTransformConfig {
+  enabled: boolean;
+  stripFields?: string[];
+  renameFields?: Record<string, string>;
+  maskFields?: ResponseTransformMaskRule[];
+  injectFields?: Record<string, any>;
 }
 
 export type ParameterLocation = 'query' | 'header' | 'path' | 'body';
@@ -661,6 +721,41 @@ export interface IDeveloperProfile {
   updatedBy?: string;
   createdAt?: Date | string;
   updatedAt?: Date | string;
+}
+
+export interface IWalletTransaction {
+  _id: string;
+  customerId: string;
+  type: 'credit' | 'debit' | 'refund' | 'razorpay_topup' | 'webhook_topup';
+  amount: number;
+  balanceAfter: number;
+  currency: string;
+  description: string;
+  referenceId?: string;
+  apiSlug?: string;
+  createdBy: string;
+  createdAt: Date;
+}
+
+export interface IPaymentOrder {
+  _id: string;
+  orderId: string;
+  provider: 'razorpay' | 'generic_webhook';
+  customerId?: string;
+  customerUsername?: string;
+  planId?: string;
+  amount: number;
+  currency: string;
+  purpose: 'wallet_topup' | 'plan_renewal' | 'new_key_provision';
+  extendDays?: number;
+  paymentLinkUrl?: string;
+  providerPaymentId?: string;
+  status: 'created' | 'paid' | 'failed' | 'expired';
+  metadata?: Record<string, any>;
+  createdBy: string;
+  paidAt?: Date;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 

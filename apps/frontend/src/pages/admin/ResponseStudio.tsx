@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ResponseTransformerPanel } from '../../components/ResponseTransformerPanel';
 import {
   Sliders,
   Play,
@@ -268,6 +269,8 @@ export const AdminResponseStudio: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <ResponseTransformerPanel />
     </div>
   );
 };

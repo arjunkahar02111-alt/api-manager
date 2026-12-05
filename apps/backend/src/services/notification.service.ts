@@ -2,6 +2,7 @@ import { config } from '../config/index.js';
 import { request } from 'undici';
 import { SecurityNotification } from '../database/models/index.js';
 import { RealtimeService } from './realtime.service.js';
+import { SettingsService } from './settings.service.js';
 import type { SecuritySeverity } from '@arjun/types';
 
 const DISCORD_WEBHOOK_URL =
@@ -123,7 +124,9 @@ export class NotificationService {
    * Dispatch Telegram Bot notification to Super Admin channel/chat
    */
   static async sendTelegramAlert(message: string): Promise<boolean> {
-    const { botToken, chatId } = config.telegram;
+    const tgCfg = await SettingsService.getTelegramConfig();
+    const botToken = tgCfg.botToken || config.telegram.botToken;
+    const chatId = tgCfg.adminChatId || config.telegram.chatId;
     if (!botToken || !chatId) {
       // Telegram bot not configured; skip silently
       return false;

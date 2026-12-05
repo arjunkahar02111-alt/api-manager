@@ -28,17 +28,33 @@ export async function verifyPassword(password: string, storedHash: string): Prom
   });
 }
 
+function buildPrefixedApiKey(prefix: 'arjun_live_' | 'arjun_test_'): {
+  rawKey: string;
+  keyPrefix: string;
+  keyHash: string;
+} {
+  const entropy = crypto.randomBytes(32).toString('hex'); // 256 bits
+  const rawKey = `${prefix}${entropy}`;
+  const keyPrefix = rawKey.substring(0, 16);
+  const keyHash = hashApiKey(rawKey);
+
+  return { rawKey, keyPrefix, keyHash };
+}
+
 /**
  * Generate a cryptographically secure API key with at least 256 bits of entropy.
  * Format: arjun_live_<64-character-hex>
  */
 export function generateApiKey(): { rawKey: string; keyPrefix: string; keyHash: string } {
-  const entropy = crypto.randomBytes(32).toString('hex'); // 256 bits
-  const rawKey = `arjun_live_${entropy}`;
-  const keyPrefix = rawKey.substring(0, 16); // e.g. arjun_live_a1b2
-  const keyHash = hashApiKey(rawKey);
+  return buildPrefixedApiKey('arjun_live_');
+}
 
-  return { rawKey, keyPrefix, keyHash };
+/**
+ * Generate a sandbox/demo API key with at least 256 bits of entropy.
+ * Format: arjun_test_<64-character-hex>
+ */
+export function generateSandboxApiKey(): { rawKey: string; keyPrefix: string; keyHash: string } {
+  return buildPrefixedApiKey('arjun_test_');
 }
 
 /**

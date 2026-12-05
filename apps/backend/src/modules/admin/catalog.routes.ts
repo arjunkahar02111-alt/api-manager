@@ -1,8 +1,11 @@
 import { Router } from 'express';
-import { requireAdminAuth, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
+import crypto from 'node:crypto';
+import { requireAdminAuth, requireSuperAdmin, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
 import { CatalogService } from '../../services/catalog.service.js';
+import { ApiCatalog } from '../../database/models/index.js';
+import { safeRedisDel } from '../../services/redis.service.js';
 import { CreateApiCatalogSchema } from '@arjun/schemas';
-import { sendSuccess } from '@arjun/shared';
+import { sendSuccess, encryptSecret, NotFoundError } from '@arjun/shared';
 import importerRoutes from './importer.routes.js';
 
 const router = Router();
@@ -111,6 +114,65 @@ router.post('/:id/disable', async (req: AuthenticatedAdminRequest, res, next) =>
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const updated = await CatalogService.toggleStatus(req.params.id as string, 'disabled', req.admin!.id, req.admin!.username, clientIp);
     return sendSuccess(res, updated, 'API endpoint disabled');
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/key-pool', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const { label, credential, weight } = req.body || {};
+    if (!credential || typeof credential !== 'string') {
+      return res.status(400).json({ success: false, error: { message: 'credential is required' } });
+    }
+    const api = await ApiCatalog.findById(req.params.id);
+    if (!api) throw new NotFoundError('API endpoint not found');
+
+    const entry = {
+      id: `pool_${crypto.randomBytes(4).toString('hex')}`,
+      label: label || 'Pool Key',
+      encryptedCredential: encryptSecret(credential.trim()),
+      credentialPrefix: `${credential.trim().slice(0, 4)}...${credential.trim().slice(-4)}`,
+      enabled: true,
+      weight: Number(weight) || 1,
+    };
+    api.upstreamKeyPool = [...(api.upstreamKeyPool || []), entry];
+    api.markModified('upstreamKeyPool');
+    await api.save();
+
+    await safeRedisDel(`gateway:api:${api.gatewayPath}`);
+    return sendSuccess(res, api, 'Upstream pool key added');
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id/key-pool/:keyId', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const api = await ApiCatalog.findById(req.params.id);
+    if (!api) throw new NotFoundError('API endpoint not found');
+
+    api.upstreamKeyPool = (api.upstreamKeyPool || []).filter((k: any) => k.id !== req.params.keyId);
+    api.markModified('upstreamKeyPool');
+    await api.save();
+
+    await safeRedisDel(`gateway:api:${api.gatewayPath}`);
+    return sendSuccess(res, api, 'Upstream pool key removed');
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/reset-circuit', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const api = await ApiCatalog.findById(req.params.id).lean();
+    if (!api) throw new NotFoundError('API endpoint not found');
+
+    await safeRedisDel(`gateway:cb:${api.upstreamBaseUrl.replace(/\/$/, '')}`);
+    for (const b of api.backupUpstreams || []) {
+      if (b?.url) await safeRedisDel(`gateway:cb:${b.url.replace(/\/$/, '')}`);
+    }
+    return sendSuccess(res, null, 'Circuit breakers reset for all upstreams');
   } catch (err) {
     next(err);
   }

@@ -32,7 +32,12 @@ import adminAlertRoutes from './modules/admin/alert.routes.js';
 import adminIncidentRoutes from './modules/admin/incident.routes.js';
 import adminResponseConfigRoutes from './modules/admin/responseConfig.routes.js';
 import adminDeveloperProfileRoutes from './modules/admin/developerProfile.routes.js';
+import adminBillingRoutes from './modules/admin/billing.routes.js';
+import adminResellerRoutes from './modules/admin/reseller.routes.js';
 import publicDeveloperProfileRoutes from './modules/public/developerProfile.routes.js';
+import publicStatusRoutes from './modules/public/status.routes.js';
+import publicTelegramRoutes from './modules/public/telegram.routes.js';
+import publicBillingWebhookRoutes from './modules/public/billingWebhook.routes.js';
 import announcementAckRoutes from './modules/customer/announcementAck.routes.js';
 
 // Customer route imports
@@ -170,7 +175,12 @@ app.use('/api/v1/admin/alerts', adminAlertRoutes);
 app.use('/api/v1/admin/incidents', adminIncidentRoutes);
 app.use('/api/v1/admin/response-config', adminResponseConfigRoutes);
 app.use('/api/v1/admin/developer-profile', adminDeveloperProfileRoutes);
+app.use('/api/v1/admin/billing', adminBillingRoutes);
+app.use('/api/v1/admin/resellers', adminResellerRoutes);
 app.use('/api/v1/developer-profile', publicDeveloperProfileRoutes);
+app.use('/api/v1/status', publicStatusRoutes);
+app.use('/api/v1/telegram', publicTelegramRoutes);
+app.use('/api/v1/webhooks/payments', publicBillingWebhookRoutes);
 app.use('/api/v1/announcements', announcementAckRoutes);
 
 // Customer API Routes

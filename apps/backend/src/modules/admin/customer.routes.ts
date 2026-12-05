@@ -2,17 +2,26 @@ import { Router } from 'express';
 import { requireAdminAuth, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
 import { CustomerService } from '../../services/customer.service.js';
 import { CreateCustomerSchema, UpdateCustomerSchema, ExtendCustomerValiditySchema, ResetBoundIpSchema } from '@arjun/schemas';
-import { Customer, ApiKey } from '../../database/models/index.js';
-import { getRedisClient } from '../../services/redis.service.js';
+import { Customer, ApiKey, Administrator } from '../../database/models/index.js';
+import { safeRedisDel } from '../../services/redis.service.js';
 import { SocketService } from '../../services/socket.service.js';
 import { SecurityService } from '../../services/security.service.js';
-import { sendSuccess, NotFoundError } from '@arjun/shared';
+import { sendSuccess, NotFoundError, ForbiddenError, generateSandboxApiKey } from '@arjun/shared';
 
 const router = Router();
 
 router.use(requireAdminAuth);
 
-router.get('/', async (req, res, next) => {
+async function assertResellerAccess(req: AuthenticatedAdminRequest, customerId: string) {
+  if (req.admin?.role === 'reseller') {
+    const owns = await Customer.findOne({ _id: customerId, resellerId: req.admin.id }).lean();
+    if (!owns) {
+      throw new ForbiddenError('Resellers can only manage their own client accounts', 'RESELLER_SCOPE_DENIED');
+    }
+  }
+}
+
+router.get('/', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const page = parseInt(req.query.page as string, 10) || 1;
     const limit = parseInt(req.query.limit as string, 10) || 20;
@@ -20,6 +29,9 @@ router.get('/', async (req, res, next) => {
     const status = req.query.status as string;
 
     const query: Record<string, unknown> = { status: { $ne: 'deleted' } };
+    if (req.admin?.role === 'reseller') {
+      query.resellerId = req.admin.id;
+    }
     if (status) query.status = status;
     if (search) {
       query.$or = [
@@ -60,9 +72,33 @@ router.post('/', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const validated = CreateCustomerSchema.parse(req.body);
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const payload: any = { ...validated };
+
+    if (req.admin?.role === 'reseller') {
+      const reseller = await Administrator.findById(req.admin.id);
+      if (!reseller) throw new ForbiddenError('Reseller account not found');
+      const cfg = reseller.resellerConfig;
+      const existingCount = await Customer.countDocuments({ resellerId: req.admin.id, status: { $ne: 'deleted' } });
+      if (cfg?.maxCustomers && existingCount >= cfg.maxCustomers) {
+        throw new ForbiddenError(`Reseller customer limit (${cfg.maxCustomers}) reached`);
+      }
+      const cost = Number(payload.price || 0);
+      if (cost > 0 && (cfg?.creditBalance || 0) < cost) {
+        throw new ForbiddenError('Insufficient reseller credit balance');
+      }
+      if (cost > 0 && reseller.resellerConfig) {
+        reseller.resellerConfig.creditBalance -= cost;
+        reseller.markModified('resellerConfig');
+        await reseller.save();
+      }
+      payload.resellerId = req.admin.id;
+      if (!payload.developerTag && cfg?.defaultDeveloperTag) {
+        payload.developerTag = cfg.defaultDeveloperTag;
+      }
+    }
 
     const result = await CustomerService.createCustomer(
-      validated as any,
+      payload,
       req.admin!.id,
       req.admin!.username,
       clientIp
@@ -128,9 +164,10 @@ router.post('/bulk-renew', async (req: AuthenticatedAdminRequest, res, next) => 
   }
 });
 
-router.get('/:id', async (req, res, next) => {
+router.get('/:id', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const id = req.params.id as string;
+    await assertResellerAccess(req, id);
     const customer = await Customer.findById(id).lean();
     if (!customer || customer.status === 'deleted') {
       throw new NotFoundError('Customer not found');
@@ -152,6 +189,7 @@ router.get('/:id', async (req, res, next) => {
 router.patch('/:id', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const id = req.params.id as string;
+    await assertResellerAccess(req, id);
     const validated = UpdateCustomerSchema.parse(req.body);
     const customer = await Customer.findById(id);
     if (!customer) throw new NotFoundError('Customer not found');
@@ -162,9 +200,11 @@ router.patch('/:id', async (req: AuthenticatedAdminRequest, res, next) => {
     // Invalidate cached key in Redis so changes apply immediately
     const key = await ApiKey.findOne({ customerId: customer._id, status: 'active' });
     if (key) {
-      const redis = getRedisClient();
-      await redis.del(`auth:key:${key.keyHash}`);
-      await redis.del(`key:bound_ip:${key.keyHash}`);
+      await safeRedisDel(`auth:key:${key.keyHash}`);
+      await safeRedisDel(`key:bound_ip:${key.keyHash}`);
+    }
+    if (customer.sandboxKeyHash) {
+      await safeRedisDel(`auth:key:${customer.sandboxKeyHash}`);
     }
 
     SocketService.broadcastToAdmin('client:updated', {
@@ -250,9 +290,33 @@ router.post('/:id/reset-usage', async (req: AuthenticatedAdminRequest, res, next
   }
 });
 
+router.post('/:id/sandbox-key', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const id = req.params.id as string;
+    await assertResellerAccess(req, id);
+    const customer = await Customer.findById(id);
+    if (!customer || customer.status === 'deleted') throw new NotFoundError('Customer not found');
+
+    if (customer.sandboxKeyHash) {
+      await safeRedisDel(`auth:key:${customer.sandboxKeyHash}`);
+    }
+
+    const { rawKey, keyPrefix, keyHash } = generateSandboxApiKey();
+    customer.sandboxKeyHash = keyHash;
+    customer.sandboxKeyPrefix = keyPrefix;
+    customer.sandboxEnabled = true;
+    await customer.save();
+
+    return sendSuccess(res, { rawKey, keyPrefix, sandboxEnabled: true }, 'Sandbox key generated');
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.delete('/:id', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const id = req.params.id as string;
+    await assertResellerAccess(req, id);
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     await CustomerService.deleteCustomer(id, req.admin!.id, req.admin!.username, clientIp);
     return sendSuccess(res, null, 'Customer deleted successfully');

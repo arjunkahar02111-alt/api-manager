@@ -1,0 +1,70 @@
+import { Router } from 'express';
+import { requireAdminAuth, requireSuperAdmin, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
+import { BillingService } from '../../services/billing.service.js';
+import { WalletAdjustmentSchema, CreatePaymentOrderSchema } from '@arjun/schemas';
+import { sendSuccess, ForbiddenError } from '@arjun/shared';
+import { Customer } from '../../database/models/index.js';
+
+const router = Router();
+
+router.use(requireAdminAuth);
+
+router.get('/transactions', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const customerId = req.query.customerId as string | undefined;
+    if (req.admin!.role === 'reseller') {
+      if (!customerId) {
+        return sendSuccess(res, []);
+      }
+      const c = await Customer.findOne({ _id: customerId, resellerId: req.admin!.id }).lean();
+      if (!c) throw new ForbiddenError('Access denied for this customer');
+    }
+    const list = await BillingService.listTransactions(customerId);
+    return sendSuccess(res, list);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/customers/:id/wallet', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const customerId = req.params.id as string;
+    if (req.admin!.role === 'reseller') {
+      const c = await Customer.findOne({ _id: customerId, resellerId: req.admin!.id }).lean();
+      if (!c) throw new ForbiddenError('Access denied for this customer');
+    }
+    const validated = WalletAdjustmentSchema.parse(req.body);
+    const result = await BillingService.adjustWallet({
+      customerId,
+      amount: validated.amount,
+      type: validated.type,
+      description: validated.description,
+      referenceId: validated.referenceId,
+      createdBy: req.admin!.username,
+    });
+    return sendSuccess(res, result, 'Wallet balance updated successfully');
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/orders', requireSuperAdmin, async (_req, res, next) => {
+  try {
+    const orders = await BillingService.listOrders();
+    return sendSuccess(res, orders);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/orders', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const validated = CreatePaymentOrderSchema.parse(req.body);
+    const order = await BillingService.createPaymentOrder(validated, req.admin!.username);
+    return sendSuccess(res, order, 'Payment order created', 201);
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;

@@ -331,4 +331,68 @@ export class ResponseSanitizer {
 
     return cleaned;
   }
+
+  /**
+   * Applies admin-configured visual field transformation rules:
+   * stripFields (dot paths), renameFields (dot-path -> newKey), maskFields, injectFields.
+   */
+  static applyTransform(payload: any, config?: {
+    enabled?: boolean;
+    stripFields?: string[];
+    renameFields?: Record<string, string>;
+    maskFields?: { path: string; visibleChars?: number }[];
+    injectFields?: Record<string, any>;
+  }): any {
+    if (!config?.enabled || !payload || typeof payload !== 'object') {
+      return payload;
+    }
+
+    const clone = JSON.parse(JSON.stringify(payload));
+
+    const resolveParent = (obj: any, path: string): { parent: any; key: string } | null => {
+      const parts = path.split('.').filter(Boolean);
+      if (parts.length === 0 || !obj || typeof obj !== 'object') return null;
+      let curr = obj;
+      for (let i = 0; i < parts.length - 1; i++) {
+        curr = curr?.[parts[i]];
+        if (!curr || typeof curr !== 'object') return null;
+      }
+      return { parent: curr, key: parts[parts.length - 1] };
+    };
+
+    for (const path of config.stripFields || []) {
+      const target = resolveParent(clone, path);
+      if (target) delete target.parent[target.key];
+    }
+
+    if (config.renameFields) {
+      for (const [oldPath, newKey] of Object.entries(config.renameFields)) {
+        if (!newKey) continue;
+        const target = resolveParent(clone, oldPath);
+        if (target && Object.prototype.hasOwnProperty.call(target.parent, target.key)) {
+          target.parent[newKey] = target.parent[target.key];
+          if (target.key !== newKey) delete target.parent[target.key];
+        }
+      }
+    }
+
+    for (const rule of config.maskFields || []) {
+      if (!rule?.path) continue;
+      const target = resolveParent(clone, rule.path);
+      if (target && target.parent[target.key] !== undefined && target.parent[target.key] !== null) {
+        const visibleChars = rule.visibleChars ?? 4;
+        const str = String(target.parent[target.key]);
+        target.parent[target.key] =
+          str.length <= visibleChars
+            ? '*'.repeat(Math.max(4, str.length))
+            : `${'*'.repeat(Math.max(4, str.length - visibleChars))}${str.slice(-visibleChars)}`;
+      }
+    }
+
+    if (config.injectFields && typeof config.injectFields === 'object' && !Array.isArray(clone)) {
+      Object.assign(clone, config.injectFields);
+    }
+
+    return clone;
+  }
 }

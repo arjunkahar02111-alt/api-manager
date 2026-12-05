@@ -134,6 +134,10 @@ export const AdminCustomers: React.FC = () => {
     currency: 'USD',
     additionalDays: 0,
     notes: '',
+    billingMode: 'quota',
+    allowedCountries: '',
+    blockedCountries: '',
+    blockVpnDatacenter: false,
   });
 
   const [formError, setFormError] = useState<string | null>(null);
@@ -313,6 +317,10 @@ export const AdminCustomers: React.FC = () => {
       currency: c.currency || 'USD',
       additionalDays: 0,
       notes: c.notes || '',
+      billingMode: c.billingMode || 'quota',
+      allowedCountries: (c.allowedCountries || []).join(', '),
+      blockedCountries: (c.blockedCountries || []).join(', '),
+      blockVpnDatacenter: Boolean(c.blockVpnDatacenter),
     });
     setFormError(null);
     setShowEditModal(true);
@@ -337,6 +345,16 @@ export const AdminCustomers: React.FC = () => {
             price: Number(editFormData.price),
             currency: editFormData.currency,
             notes: editFormData.notes,
+            billingMode: editFormData.billingMode,
+            allowedCountries: editFormData.allowedCountries
+              .split(',')
+              .map((s) => s.trim().toUpperCase())
+              .filter((s) => s.length === 2),
+            blockedCountries: editFormData.blockedCountries
+              .split(',')
+              .map((s) => s.trim().toUpperCase())
+              .filter((s) => s.length === 2),
+            blockVpnDatacenter: editFormData.blockVpnDatacenter,
           }),
         },
         'admin'
@@ -649,6 +667,19 @@ export const AdminCustomers: React.FC = () => {
                             className="p-1.5 border border-[#333333] hover:border-white text-white transition-colors"
                           >
                             <Settings className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={async () => {
+                              const r = await apiRequest(`/api/v1/admin/customers/${c._id}/sandbox-key`, { method: 'POST' }, 'admin');
+                              if (r.success && r.data?.rawKey) {
+                                alert(`Sandbox Key for ${c.username}:\n${r.data.rawKey}\n\n(Returns mock/sample responses at zero upstream cost)`);
+                                fetchCustomers();
+                              }
+                            }}
+                            title="Generate Sandbox Test Key (arjun_test_...)"
+                            className="p-1.5 border border-[#333333] hover:border-[#A020F0] hover:text-[#C77DFF] text-white transition-colors"
+                          >
+                            <Key className="w-3.5 h-3.5" />
                           </button>
                           <button
                             onClick={() => handleResetBoundIp(c._id, c.username)}
@@ -1007,6 +1038,45 @@ export const AdminCustomers: React.FC = () => {
               onChange={(e) => setEditFormData({ ...editFormData, notes: e.target.value })}
               className="w-full bg-[#0A0A0A] border-2 border-[#333333] focus:border-white px-3 py-2 text-xs text-white rounded-none"
             />
+          </div>
+
+          <div className="bg-[#0A0A0A] p-3 border-2 border-[#262626] space-y-3">
+            <div className="text-[10px] font-bold text-[#C77DFF] uppercase tracking-wider">
+              Billing Mode &amp; Geo-IP / VPN Fencing
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <select
+                value={editFormData.billingMode}
+                onChange={(e) => setEditFormData({ ...editFormData, billingMode: e.target.value })}
+                className="bg-[#121212] border border-[#333333] px-2 py-1.5 text-xs text-white"
+              >
+                <option value="quota">Quota Plan</option>
+                <option value="wallet">Pay-Per-Call Wallet</option>
+                <option value="hybrid">Hybrid</option>
+              </select>
+              <input
+                type="text"
+                placeholder="Allow Countries (e.g. IN,US)"
+                value={editFormData.allowedCountries}
+                onChange={(e) => setEditFormData({ ...editFormData, allowedCountries: e.target.value })}
+                className="bg-[#121212] border border-[#333333] px-2 py-1.5 text-xs text-white"
+              />
+              <input
+                type="text"
+                placeholder="Block Countries (e.g. CN,RU)"
+                value={editFormData.blockedCountries}
+                onChange={(e) => setEditFormData({ ...editFormData, blockedCountries: e.target.value })}
+                className="bg-[#121212] border border-[#333333] px-2 py-1.5 text-xs text-white"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[#A39BAD] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editFormData.blockVpnDatacenter}
+                onChange={(e) => setEditFormData({ ...editFormData, blockVpnDatacenter: e.target.checked })}
+              />
+              <span>Block VPN, Proxy &amp; Datacenter IPs</span>
+            </label>
           </div>
 
           <div className="flex justify-end gap-3 pt-4 border-t-2 border-[#262626]">

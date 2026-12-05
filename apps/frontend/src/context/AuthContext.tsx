@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import { apiRequest } from '../services/api';
 
 interface AuthContextType {
-  role: 'super_admin' | 'customer' | null;
+  role: 'super_admin' | 'reseller' | 'customer' | null;
   user: any | null;
   token: string | null;
   adminLogin: (tokens: { accessToken: string; admin: any }) => void;
@@ -15,7 +15,7 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [role, setRole] = useState<'super_admin' | 'customer' | null>(null);
+  const [role, setRole] = useState<'super_admin' | 'reseller' | 'customer' | null>(null);
   const [user, setUser] = useState<any | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -51,7 +51,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // Verify server-side session validity
           const meRes = await apiRequest('/api/v1/admin/auth/me', {}, 'admin');
           if (meRes.success && meRes.data?.admin) {
-            setRole('super_admin');
+            setRole(meRes.data.admin.role === 'reseller' ? 'reseller' : 'super_admin');
             setToken(adminToken);
             setUser(meRes.data.admin);
           } else {
@@ -88,7 +88,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     localStorage.removeItem('arjun_customer_user');
     setToken(data.accessToken);
     setUser(data.admin);
-    setRole('super_admin');
+    setRole(data.admin?.role === 'reseller' ? 'reseller' : 'super_admin');
   };
 
   const customerLogin = (data: { token: string; customer: any }) => {
@@ -103,7 +103,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     try {
-      if (role === 'super_admin') {
+      if (role === 'super_admin' || role === 'reseller') {
         await apiRequest('/api/v1/admin/auth/logout', { method: 'POST' }, 'admin');
       }
     } catch {
@@ -121,7 +121,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logoutAll = async () => {
     try {
-      if (role === 'super_admin') {
+      if (role === 'super_admin' || role === 'reseller') {
         await apiRequest('/api/v1/admin/auth/logout-all', { method: 'POST' }, 'admin');
       }
     } catch {

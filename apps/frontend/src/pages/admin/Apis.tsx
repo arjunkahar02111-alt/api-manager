@@ -5,6 +5,7 @@ import { Badge } from '../../components/Badge';
 import { Modal } from '../../components/Modal';
 import { UniversalApiImporterModal } from '../../components/UniversalApiImporterModal';
 import { ClientPackageModal } from '../../components/ClientPackageModal';
+import { ApiResilienceModal } from '../../components/ApiResilienceModal';
 import {
   Zap,
   Copy,
@@ -21,6 +22,7 @@ import {
   Sparkles,
   Package,
   RotateCw,
+  Shield,
 } from 'lucide-react';
 
 const getPublicGatewayBaseUrl = () => {
@@ -43,6 +45,7 @@ export const AdminApis: React.FC = () => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showImporterModal, setShowImporterModal] = useState(false);
   const [selectedPackageApiId, setSelectedPackageApiId] = useState<string | null>(null);
+  const [selectedResilienceApi, setSelectedResilienceApi] = useState<any | null>(null);
   const [purgingId, setPurgingId] = useState<string | null>(null);
   const [purgeNotification, setPurgeNotification] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -496,6 +499,14 @@ export const AdminApis: React.FC = () => {
                             <Package className="w-3 h-3 text-cyan-400" />
                             Package
                           </button>
+                          <button
+                            onClick={() => setSelectedResilienceApi(api)}
+                            title="Failover, Key Pool & Per-Call Price"
+                            className="px-2.5 py-1 bg-[#111A2B] border border-[#2A1A4A] hover:border-[#A020F0] text-white text-[11px] font-bold uppercase tracking-wider flex items-center gap-1 transition-colors rounded-none"
+                          >
+                            <Shield className="w-3 h-3 text-[#C77DFF]" />
+                            Failover
+                          </button>
                           {api.cachePolicy?.enabled && (
                             <button
                               onClick={() => handlePurgeCache(api._id, api.name)}
@@ -662,6 +673,14 @@ export const AdminApis: React.FC = () => {
         apiId={selectedPackageApiId}
         isOpen={Boolean(selectedPackageApiId)}
         onClose={() => setSelectedPackageApiId(null)}
+      />
+
+      {/* Resilience, Failover & Key Pool Modal */}
+      <ApiResilienceModal
+        api={selectedResilienceApi}
+        isOpen={Boolean(selectedResilienceApi)}
+        onClose={() => setSelectedResilienceApi(null)}
+        onSaved={() => fetchApis()}
       />
     </div>
   );

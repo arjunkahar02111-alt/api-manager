@@ -7,7 +7,14 @@ const AdministratorSchema = new Schema<AdministratorDocument>(
   {
     username: { type: String, required: true, unique: true, trim: true, lowercase: true },
     passwordHash: { type: String, required: true },
-    role: { type: String, enum: ['super_admin', 'admin'], default: 'super_admin' },
+    role: { type: String, enum: ['super_admin', 'admin', 'reseller'], default: 'super_admin' },
+    resellerConfig: {
+      creditBalance: { type: Number, default: 0 },
+      maxCustomers: { type: Number, default: 50 },
+      defaultDeveloperTag: { type: String, default: 'arjunkahar' },
+      allowedApiIds: { type: [String], default: ['*'] },
+      commissionPercent: { type: Number, default: 0 },
+    },
     totpEnabled: { type: Boolean, default: false },
     totpSecretEncrypted: { type: String },
     backupCodesHashed: { type: [String], default: [] },

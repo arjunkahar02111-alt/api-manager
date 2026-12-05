@@ -6,6 +6,10 @@ import type {
   ParameterMapping,
   ParameterDefinition,
   CachePolicyConfig,
+  BackupUpstreamConfig,
+  UpstreamKeyPoolEntry,
+  CircuitBreakerConfig,
+  ResponseTransformConfig,
 } from '@arjun/types';
 
 export interface RouteConfig {
@@ -30,6 +34,12 @@ export interface RouteConfig {
   responseEnvelope?: 'preserve' | 'wrap' | 'header_only';
   originalCurl?: string;
   sampleRequest?: any;
+  sampleResponse?: any;
+  backupUpstreams?: BackupUpstreamConfig[];
+  upstreamKeyPool?: UpstreamKeyPoolEntry[];
+  circuitBreaker?: CircuitBreakerConfig;
+  pricePerCall?: number;
+  responseTransform?: ResponseTransformConfig;
 }
 
 export interface ResolvedRoute {
@@ -106,6 +116,12 @@ export class RouteResolver {
           responseEnvelope: api.responseEnvelope || 'preserve',
           originalCurl: api.originalCurl,
           sampleRequest: api.sampleRequest,
+          sampleResponse: api.sampleResponse,
+          backupUpstreams: api.backupUpstreams,
+          upstreamKeyPool: api.upstreamKeyPool,
+          circuitBreaker: api.circuitBreaker,
+          pricePerCall: api.pricePerCall ?? 0,
+          responseTransform: api.responseTransform,
         };
 
         await this.redis.set(cacheKey, JSON.stringify(routeConfig), 'EX', 60);
