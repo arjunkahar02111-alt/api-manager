@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requireAdminAuth, requireSuperAdmin, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
 import { BillingService } from '../../services/billing.service.js';
+import { TelegramBotService } from '../../services/telegramBot.service.js';
 import { WalletAdjustmentSchema, CreatePaymentOrderSchema } from '@arjun/schemas';
 import { sendSuccess, ForbiddenError } from '@arjun/shared';
 import { Customer } from '../../database/models/index.js';
@@ -69,12 +70,35 @@ router.post('/orders', async (req: AuthenticatedAdminRequest, res, next) => {
 
 router.post('/orders/:orderId/mark-paid', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
   try {
+    const overrideAmt = req.body?.amount !== undefined ? Number(req.body.amount) : undefined;
     const result = await BillingService.markOrderPaid(
       req.params.orderId as string,
       req.admin!.username,
-      req.body?.referenceId
+      req.body?.referenceId,
+      overrideAmt && !isNaN(overrideAmt) && overrideAmt > 0 ? overrideAmt : undefined
     );
+    if (!result.alreadyProcessed && result.order?.metadata?.telegramChatId) {
+      TelegramBotService.sendMessage(
+        result.order.metadata.telegramChatId,
+        (result as any).provisionedKey
+          ? `✅ <b>Payment Approved (${result.order.currency} ${result.order.amount})!</b>\nAPI Key: <code>${(result as any).provisionedKey}</code>`
+          : `✅ <b>Payment Approved!</b>\nCredited <b>${result.order.currency} ${result.order.amount}</b> to your wallet.`
+      ).catch(() => {});
+    }
     return sendSuccess(res, result, 'Order marked paid and fulfilled');
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/orders/:orderId/reject', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const order = await BillingService.rejectOrder(
+      req.params.orderId as string,
+      req.admin!.username,
+      req.body?.reason
+    );
+    return sendSuccess(res, order, 'Order rejected');
   } catch (err) {
     next(err);
   }

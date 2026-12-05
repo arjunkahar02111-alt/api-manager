@@ -82,6 +82,7 @@ export class BillingService {
       currency?: string;
       purpose: 'wallet_topup' | 'plan_renewal' | 'new_key_provision';
       extendDays?: number;
+      metadata?: Record<string, any>;
     },
     createdBy: string
   ) {
@@ -143,6 +144,7 @@ export class BillingService {
       purpose: params.purpose,
       extendDays: params.extendDays || 30,
       paymentLinkUrl: paymentLinkUrl || undefined,
+      metadata: params.metadata,
       status: 'created',
       createdBy,
     });
@@ -169,6 +171,7 @@ export class BillingService {
         walletBalance: order.amount,
         billingMode: 'hybrid',
         currency: order.currency,
+        telegramChatId: order.metadata?.telegramChatId ? String(order.metadata.telegramChatId) : undefined,
         createdBy: sourceLabel,
       });
       await ApiKey.create({
@@ -214,11 +217,14 @@ export class BillingService {
     return { order, provisionedKey };
   }
 
-  static async markOrderPaid(orderId: string, approvedBy: string, referenceId?: string) {
+  static async markOrderPaid(orderId: string, approvedBy: string, referenceId?: string, overrideAmount?: number) {
     const order = await PaymentOrder.findOne({ orderId });
     if (!order) throw new NotFoundError(`Payment order ${orderId} not found`);
     if (order.status === 'paid') return { alreadyProcessed: true, order };
 
+    if (overrideAmount !== undefined && overrideAmount > 0) {
+      order.amount = overrideAmount;
+    }
     order.status = 'paid';
     order.paidAt = new Date();
     if (referenceId) order.providerPaymentId = referenceId;
@@ -226,6 +232,18 @@ export class BillingService {
 
     const fulfilled = await this.fulfillPaidOrder(order, `admin:${approvedBy}`, referenceId);
     return { alreadyProcessed: false, ...fulfilled };
+  }
+
+  static async rejectOrder(orderId: string, rejectedBy: string, reason = 'Payment not verified') {
+    const order = await PaymentOrder.findOne({ orderId });
+    if (!order) throw new NotFoundError(`Payment order ${orderId} not found`);
+    if (order.status === 'paid') {
+      throw new ValidationError('Order is already paid and fulfilled');
+    }
+    order.status = 'failed';
+    order.metadata = { ...(order.metadata || {}), rejectedBy, rejectedReason: reason };
+    await order.save();
+    return order;
   }
 
   static async processPaymentWebhook(

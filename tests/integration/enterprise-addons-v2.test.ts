@@ -215,6 +215,25 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
         message: { chat: { id: 999000111 }, text: '/health' },
       });
       expect(adminHealth.reply).toContain('KARVION SYSTEM HEALTH');
+
+      // New user Telegram /topup -> /paid -> Admin /approve with exact paid amount
+      const topupRes = await TelegramBotService.processUpdate({
+        message: { chat: { id: 777888999 }, from: { username: 'newbuyer' }, text: '/topup 500' },
+      });
+      expect(topupRes.reply).toContain('https://razorpay.me/@arjunkahar/500');
+      const orderMatch = topupRes.reply!.match(/ord_[a-f0-9]+/);
+      expect(orderMatch).not.toBeNull();
+      const ordId = orderMatch![0];
+
+      const paidClaim = await TelegramBotService.processUpdate({
+        message: { chat: { id: 777888999 }, text: `/paid ${ordId} UTR998877` },
+      });
+      expect(paidClaim.reply).toContain('UTR998877');
+
+      const approveRes = await TelegramBotService.processUpdate({
+        message: { chat: { id: 999000111 }, text: `/approve ${ordId} 750` },
+      });
+      expect(approveRes.reply).toContain('INR 750');
     } finally {
       sendSpy.mockRestore();
     }

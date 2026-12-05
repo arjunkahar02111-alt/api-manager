@@ -303,18 +303,38 @@ export const AdminPayments: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-white">{o.currency} {o.amount} — {o.status}</span>
-                    {o.status !== 'paid' && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const r = await apiRequest(`/api/v1/admin/billing/orders/${o.orderId}/mark-paid`, { method: 'POST' }, 'admin');
-                          setActionMsg(r.success ? `Order ${o.orderId} marked paid & credited.` : r.error?.message || 'Failed');
-                          fetchPayments();
-                        }}
-                        className="px-2 py-0.5 bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-[10px] uppercase font-bold"
-                      >
-                        Mark Paid
-                      </button>
+                    {o.status !== 'paid' && o.status !== 'failed' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const entered = window.prompt(`Confirm actual amount paid (${o.currency}):`, String(o.amount));
+                            if (entered === null) return;
+                            const amt = Number(entered);
+                            const r = await apiRequest(
+                              `/api/v1/admin/billing/orders/${o.orderId}/mark-paid`,
+                              { method: 'POST', body: JSON.stringify({ amount: !isNaN(amt) && amt > 0 ? amt : o.amount }) },
+                              'admin'
+                            );
+                            setActionMsg(r.success ? `Order ${o.orderId} approved & credited.` : r.error?.message || 'Failed');
+                            fetchPayments();
+                          }}
+                          className="px-2 py-0.5 bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-[10px] uppercase font-bold"
+                        >
+                          Approve &amp; Credit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const r = await apiRequest(`/api/v1/admin/billing/orders/${o.orderId}/reject`, { method: 'POST' }, 'admin');
+                            setActionMsg(r.success ? `Order ${o.orderId} rejected.` : r.error?.message || 'Failed');
+                            fetchPayments();
+                          }}
+                          className="px-2 py-0.5 bg-rose-950/40 border border-rose-500/40 text-rose-300 text-[10px] uppercase font-bold"
+                        >
+                          Reject
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>

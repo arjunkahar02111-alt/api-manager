@@ -50,11 +50,15 @@ const SEARCH_SYNONYMS = [
   'q',
   'search',
   'v_num',
+  'vnum',
+  'veh_no',
+  'vno',
   'vehicle_number',
   'vehicle',
   'rc',
   'rc_number',
   'rc_num',
+  'rcnum',
   'rcno',
   'number',
   'num',
@@ -718,7 +722,7 @@ export class ProxyEngine {
         .replace(/\{(\w+)\}/gi, clientSearchVal)
         .replace(/:(\w+)/gi, clientSearchVal);
 
-      const upstreamText = `${route.upstreamBaseUrl || ''} ${route.upstreamPath || ''} ${(route.parameterMappings || []).map((m: any) => `${m.providerName} ${m.clientName}`).join(' ')}`.toLowerCase();
+      const upstreamText = `${route.upstreamBaseUrl || ''} ${route.upstreamPath || ''} ${(route as any).originalCurl || ''} ${JSON.stringify(route.parameterDefinitions || [])} ${(route.parameterMappings || []).map((m: any) => `${m.providerName} ${m.clientName}`).join(' ')}`.toLowerCase();
 
       // Set any synonym mentioned in the upstream configuration
       for (const syn of SEARCH_SYNONYMS) {
@@ -728,9 +732,13 @@ export class ProxyEngine {
       }
 
       // Universal bidirectional safeguard:
-      // Always populate BOTH 'term' AND 'query' with clientSearchVal so neither can ever be missing or empty!
+      // Always populate 'term', 'query', and for vehicle/RC routes also 'vnum' / 'v_num' so none can ever be missing
       urlObj.searchParams.set('term', clientSearchVal);
       urlObj.searchParams.set('query', clientSearchVal);
+      const routeHint = `${route.name || ''} ${route.slug || ''} ${route.gatewayPath || ''} ${upstreamText}`.toLowerCase();
+      if (/(vehicle|v2n|challan|fastag|vnum|\brc\b|rc_|_rc)/i.test(routeHint) || upstreamText.includes('vnum')) {
+        urlObj.searchParams.set('vnum', clientSearchVal);
+      }
     }
 
     // Universal upstream safeguard for 'type' parameter:
@@ -762,6 +770,9 @@ export class ProxyEngine {
         }
         if (parsedJsonBody.v_num !== undefined || upstreamText.includes('v_num')) {
           parsedJsonBody.v_num = clientSearchVal;
+        }
+        if (parsedJsonBody.vnum !== undefined || upstreamText.includes('vnum')) {
+          parsedJsonBody.vnum = clientSearchVal;
         }
       }
       if (!parsedJsonBody.type) {
@@ -841,6 +852,7 @@ export class ProxyEngine {
         parsedJsonBody.query = clientSearchVal;
         parsedJsonBody.search = clientSearchVal;
         parsedJsonBody.v_num = clientSearchVal;
+        parsedJsonBody.vnum = clientSearchVal;
         parsedJsonBody.rc = clientSearchVal;
         parsedJsonBody.rc_num = clientSearchVal;
         parsedJsonBody.number = clientSearchVal;

@@ -9,6 +9,7 @@ import {
   Incident,
   Announcement,
   UsageDaily,
+  PaymentOrder,
 } from '../database/models/index.js';
 import { SettingsService } from './settings.service.js';
 import { SecurityService } from './security.service.js';
@@ -65,6 +66,33 @@ export class TelegramBotService {
     } catch {}
   }
 
+  private static async notifyOrderFulfilled(res: { order: any; provisionedKey?: string }) {
+    const order = res.order;
+    const targetChatId =
+      order.metadata?.telegramChatId ||
+      (order.customerId ? (await Customer.findById(order.customerId).lean())?.telegramChatId : undefined);
+    if (!targetChatId) return;
+
+    if (res.provisionedKey) {
+      await this.sendMessage(
+        targetChatId,
+        [
+          `✅ <b>Payment Approved (${order.currency} ${order.amount})!</b>`,
+          `Your API account is now active.`,
+          `API Key: <code>${res.provisionedKey}</code>`,
+          `Wallet Balance: <b>${order.currency} ${order.amount}</b>`,
+          `Use /status anytime to monitor quota & balance.`,
+        ].join('\n')
+      );
+    } else if (order.customerId) {
+      const cust = await Customer.findById(order.customerId).lean();
+      await this.sendMessage(
+        targetChatId,
+        `✅ <b>Payment Approved!</b>\nCredited <b>${order.currency} ${order.amount}</b> to <b>${cust?.username || 'your account'}</b>.\nNew Wallet Balance: <b>${order.currency} ${cust?.walletBalance ?? order.amount}</b>.`
+      );
+    }
+  }
+
   static async processUpdate(update: any): Promise<{ handled: boolean; reply?: string }> {
     const cfg = await SettingsService.getTelegramConfig();
 
@@ -96,6 +124,17 @@ export class TelegramBotService {
         const res = await BillingService.markOrderPaid(orderId, 'telegram_admin');
         await this.answerCallback(cb.id, res.alreadyProcessed ? 'Already paid' : 'Approved & credited!');
         await this.sendMessage(chatId, `✅ Order <code>${orderId}</code> marked PAID (${res.order.currency} ${res.order.amount}).`);
+        if (!res.alreadyProcessed) await this.notifyOrderFulfilled(res);
+        return { handled: true };
+      }
+      if (data.startsWith('reject_order:')) {
+        const orderId = data.slice(13);
+        const order = await BillingService.rejectOrder(orderId, 'telegram_admin');
+        await this.answerCallback(cb.id, 'Order rejected');
+        await this.sendMessage(chatId, `❌ Order <code>${orderId}</code> rejected.`);
+        if (order.metadata?.telegramChatId) {
+          await this.sendMessage(order.metadata.telegramChatId, `❌ Payment order <code>${orderId}</code> was rejected. Contact admin if this is an error.`);
+        }
         return { handled: true };
       }
       await this.answerCallback(cb.id, 'Unknown action');
@@ -132,17 +171,19 @@ export class TelegramBotService {
               '/renew &lt;username&gt; &lt;days&gt; — Extend expiry',
               '/resetusage &lt;username&gt; — Reset daily quota',
               '/wallet &lt;username&gt; &lt;amount&gt; — Credit wallet',
-              '/approve &lt;orderId&gt; — Approve pending Razorpay.me order',
+              '/approve &lt;orderId&gt; [amount] — Approve &amp; credit order',
+              '/reject &lt;orderId&gt; — Reject pending order',
               '',
               '<b>Client Commands:</b>',
-              '/link &lt;apiKey&gt;, /status, /topup &lt;amount&gt;, /announcements',
+              '/link &lt;apiKey&gt;, /status, /topup &lt;amount&gt;, /paid &lt;orderId&gt; &lt;utr&gt;',
             ].join('\n')
           : [
               '⚡ <b>KARVION API MANAGER — CLIENT BOT</b>',
               '',
               '/link &lt;your_api_key&gt; — Link your API account',
               '/status — Check remaining quota, wallet &amp; expiry',
-              '/topup &lt;amount_inr&gt; — Generate Razorpay payment link',
+              '/topup &lt;amount_inr&gt; — Get Razorpay.me payment link',
+              '/paid &lt;orderId&gt; &lt;utr_or_ref&gt; — Submit payment reference for approval',
               '/announcements — View active platform notices',
             ].join('\n');
       } else if (cmd === '/link') {
@@ -184,35 +225,78 @@ export class TelegramBotService {
             `Expiry: <b>${formatExpiryDate(cust.expiresAt)}</b>`,
           ].join('\n');
         }
-      } else if (cmd === '/topup') {
+      } else if (cmd === '/topup' || cmd === '/buy') {
         const cust = await Customer.findOne({ telegramChatId: chatId, status: { $ne: 'deleted' } }).lean();
         const amt = Number(parts[1]);
-        if (!cust) {
-          reply = 'ℹ️ Link your account first using <code>/link arjun_live_...</code>';
-        } else if (isNaN(amt) || amt < 10) {
+        if (isNaN(amt) || amt < 10) {
           reply = 'Usage: <code>/topup 500</code> (minimum ₹10)';
         } else {
+          const tgUsername = (msg.from?.username || `tg_${chatId}`).replace(/[^a-zA-Z0-9_-]/g, '');
           const order = await BillingService.createPaymentOrder(
             {
-              customerId: cust._id.toString(),
-              customerUsername: cust.username,
+              customerId: cust?._id?.toString(),
+              customerUsername: cust?.username || tgUsername,
               amount: amt,
-              currency: cust.currency || 'INR',
-              purpose: 'wallet_topup',
+              currency: cust?.currency || 'INR',
+              purpose: cust ? 'wallet_topup' : 'new_key_provision',
+              metadata: { telegramChatId: chatId, telegramUser: tgUsername },
             },
-            `telegram:${cust.username}`
+            `telegram:${cust?.username || tgUsername}`
           );
           reply = order.paymentLinkUrl
-            ? `💳 <b>Pay ${order.currency} ${order.amount} via Razorpay</b>\nLink: ${order.paymentLinkUrl}\nOrder ID: <code>${order.orderId}</code>\n\nSend payment screenshot or Order ID to admin after paying!`
+            ? [
+                `💳 <b>Pay ${order.currency} ${order.amount} via Razorpay</b>`,
+                `Link: ${order.paymentLinkUrl}`,
+                `Order ID: <code>${order.orderId}</code>`,
+                '',
+                `After paying real money, send:`,
+                `<code>/paid ${order.orderId} YOUR_UTR_OR_REF</code>`,
+              ].join('\n')
             : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}.`;
-          if (cfg.adminChatId && order.provider === 'razorpay_me') {
+          if (cfg.adminChatId) {
             await this.sendMessage(
               cfg.adminChatId,
-              `💳 <b>New Razorpay.me Top-up Request</b>\nClient: <b>${cust.username}</b>\nAmount: <b>${order.currency} ${order.amount}</b>\nOrder: <code>${order.orderId}</code>\nLink: ${order.paymentLinkUrl}`,
+              `💳 <b>New ${order.purpose === 'new_key_provision' ? 'New Key Purchase' : 'Wallet Top-up'} Request</b>\nUser: <b>${cust?.username || tgUsername}</b>\nAmount: <b>${order.currency} ${order.amount}</b>\nOrder: <code>${order.orderId}</code>\nLink: ${order.paymentLinkUrl || 'N/A'}`,
               {
-                inline_keyboard: [[{ text: '✅ Approve & Credit Wallet', callback_data: `approve_order:${order.orderId}` }]],
+                inline_keyboard: [
+                  [
+                    { text: `✅ Approve ${order.currency} ${order.amount}`, callback_data: `approve_order:${order.orderId}` },
+                    { text: '❌ Reject', callback_data: `reject_order:${order.orderId}` },
+                  ],
+                ],
               }
             );
+          }
+        }
+      } else if (cmd === '/paid') {
+        const orderId = parts[1];
+        const ref = parts.slice(2).join(' ') || 'PAID_BY_CLIENT';
+        if (!orderId) {
+          reply = 'Usage: <code>/paid ord_xxxx YOUR_UTR_NUMBER</code>';
+        } else {
+          const order = await PaymentOrder.findOne({ orderId });
+          if (!order) {
+            reply = `❌ Order <code>${orderId}</code> not found.`;
+          } else if (order.status === 'paid') {
+            reply = `✅ Order <code>${orderId}</code> is already approved & credited!`;
+          } else {
+            order.providerPaymentId = ref;
+            await order.save();
+            reply = `⏳ Payment reference <code>${ref}</code> submitted for <code>${orderId}</code>. Admin will approve shortly.`;
+            if (cfg.adminChatId) {
+              await this.sendMessage(
+                cfg.adminChatId,
+                `🔔 <b>Payment Claimed by Client!</b>\nClient: <b>${order.customerUsername || chatId}</b>\nAmount: <b>${order.currency} ${order.amount}</b>\nOrder: <code>${order.orderId}</code>\nUTR / Ref: <code>${ref}</code>`,
+                {
+                  inline_keyboard: [
+                    [
+                      { text: `✅ Approve ${order.currency} ${order.amount}`, callback_data: `approve_order:${order.orderId}` },
+                      { text: '❌ Reject', callback_data: `reject_order:${order.orderId}` },
+                    ],
+                  ],
+                }
+              );
+            }
           }
         }
       } else if (cmd === '/announcements') {
@@ -350,13 +434,31 @@ export class TelegramBotService {
         }
       } else if (cmd === '/approve') {
         const orderId = parts[1];
+        const overrideAmt = parts[2] ? Number(parts[2]) : undefined;
         if (!orderId) {
-          reply = 'Usage: <code>/approve ord_...</code>';
+          reply = 'Usage: <code>/approve ord_... [actual_amount]</code>';
         } else {
-          const res = await BillingService.markOrderPaid(orderId, 'telegram_admin');
+          const res = await BillingService.markOrderPaid(
+            orderId,
+            'telegram_admin',
+            undefined,
+            overrideAmt && !isNaN(overrideAmt) && overrideAmt > 0 ? overrideAmt : undefined
+          );
           reply = res.alreadyProcessed
             ? `ℹ️ Order <code>${orderId}</code> was already marked paid.`
             : `✅ Order <code>${orderId}</code> approved & credited (${res.order.currency} ${res.order.amount}).`;
+          if (!res.alreadyProcessed) await this.notifyOrderFulfilled(res);
+        }
+      } else if (cmd === '/reject') {
+        const orderId = parts[1];
+        if (!orderId) {
+          reply = 'Usage: <code>/reject ord_...</code>';
+        } else {
+          const order = await BillingService.rejectOrder(orderId, 'telegram_admin');
+          reply = `❌ Order <code>${orderId}</code> rejected.`;
+          if (order.metadata?.telegramChatId) {
+            await this.sendMessage(order.metadata.telegramChatId, `❌ Payment order <code>${orderId}</code> was rejected.`);
+          }
         }
       } else {
         reply = 'Unknown command. Send /help for available commands.';
