@@ -46,14 +46,19 @@ export class SettingsService {
     webhookSecret: string;
     genericWebhookSecret: string;
     razorpayMeUrl: string;
+    upiVpa: string;
+    upiPayeeName: string;
   }> {
-    const [keyId, keySecret, webhookSecret, genericWebhookSecret, razorpayMeUrl] = await Promise.all([
-      this.getSecret('razorpay_key_id'),
-      this.getSecret('razorpay_key_secret'),
-      this.getSecret('razorpay_webhook_secret'),
-      this.getSecret('generic_payment_webhook_secret'),
-      this.getSecret('razorpay_me_url'),
-    ]);
+    const [keyId, keySecret, webhookSecret, genericWebhookSecret, razorpayMeUrl, upiVpa, upiPayeeName] =
+      await Promise.all([
+        this.getSecret('razorpay_key_id'),
+        this.getSecret('razorpay_key_secret'),
+        this.getSecret('razorpay_webhook_secret'),
+        this.getSecret('generic_payment_webhook_secret'),
+        this.getSecret('razorpay_me_url'),
+        this.getSecret('upi_vpa'),
+        this.getSecret('upi_payee_name'),
+      ]);
 
     return {
       keyId: keyId || process.env.RAZORPAY_KEY_ID || '',
@@ -61,6 +66,8 @@ export class SettingsService {
       webhookSecret: webhookSecret || process.env.RAZORPAY_WEBHOOK_SECRET || '',
       genericWebhookSecret: genericWebhookSecret || process.env.PAYMENT_WEBHOOK_SECRET || 'karvion_payment_webhook_secret',
       razorpayMeUrl: razorpayMeUrl || process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar',
+      upiVpa: upiVpa || process.env.UPI_VPA || '',
+      upiPayeeName: upiPayeeName || process.env.UPI_PAYEE_NAME || 'Karvion Technologies',
     };
   }
 }

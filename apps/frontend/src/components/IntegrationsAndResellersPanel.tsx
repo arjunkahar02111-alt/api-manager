@@ -12,6 +12,8 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
   const [rzpKeySecret, setRzpKeySecret] = useState('');
   const [rzpWebhookSecret, setRzpWebhookSecret] = useState('');
   const [genericWebhookSecret, setGenericWebhookSecret] = useState('');
+  const [upiVpa, setUpiVpa] = useState('');
+  const [upiPayeeName, setUpiPayeeName] = useState('Karvion Technologies');
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [resellers, setResellers] = useState<any[]>([]);
@@ -33,6 +35,8 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
       setTgChatId(intRes.data.telegram?.adminChatId || '');
       setTgPolling(intRes.data.telegram?.pollingEnabled ?? true);
       setRzpMeUrl(intRes.data.razorpay?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar');
+      setUpiVpa(intRes.data.razorpay?.upiVpa || '');
+      setUpiPayeeName(intRes.data.razorpay?.upiPayeeName || 'Karvion Technologies');
     }
     if (resRes.success) {
       setResellers(resRes.data || []);
@@ -62,6 +66,8 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
             ...(rzpKeySecret ? { keySecret: rzpKeySecret } : {}),
             ...(rzpWebhookSecret ? { webhookSecret: rzpWebhookSecret } : {}),
             ...(genericWebhookSecret ? { genericWebhookSecret } : {}),
+            upiVpa,
+            upiPayeeName,
           },
         }),
       },
@@ -215,11 +221,33 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
               />
               <input
                 type="password"
-                placeholder="Generic Webhook Secret"
+                placeholder="Generic / UPI Alert Secret"
                 value={genericWebhookSecret}
                 onChange={(e) => setGenericWebhookSecret(e.target.value)}
                 className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"
               />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                placeholder="Merchant UPI ID (e.g. arjun@okaxis)"
+                value={upiVpa}
+                onChange={(e) => setUpiVpa(e.target.value)}
+                className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"
+              />
+              <input
+                type="text"
+                placeholder="UPI Display Name"
+                value={upiPayeeName}
+                onChange={(e) => setUpiPayeeName(e.target.value)}
+                className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"
+              />
+            </div>
+            <div className="bg-[#050508] border border-[#2A1A4A] p-2.5 text-[10px] text-[#A39BAD] space-y-1">
+              <div className="text-[#C77DFF] font-bold uppercase">Instant Verification Webhooks:</div>
+              <div>Razorpay Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/razorpay</code></div>
+              <div>UPI SMS Forwarder: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/upi-alert</code> (Header: <code>x-webhook-secret</code>)</div>
+              <div>Public Checkout: <code className="text-emerald-400">https://api.karviontechnologies.in/pay</code></div>
             </div>
           </div>
         </div>

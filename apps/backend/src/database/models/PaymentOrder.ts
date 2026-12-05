@@ -19,7 +19,11 @@ const PaymentOrderSchema = new Schema<PaymentOrderDocument>(
     },
     extendDays: { type: Number },
     paymentLinkUrl: { type: String },
+    upiUri: { type: String },
+    razorpayPaymentLinkId: { type: String, index: true },
     providerPaymentId: { type: String, index: true },
+    utr: { type: String, unique: true, sparse: true, index: true },
+    verificationSource: { type: String },
     status: {
       type: String,
       enum: ['created', 'paid', 'failed', 'expired'],

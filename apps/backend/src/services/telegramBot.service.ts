@@ -284,6 +284,7 @@ export class TelegramBotService {
           paidApis.map((a) => `• ${a.name}: <b>${Math.floor(amt / Number(a.pricePerCall || 1))} hits</b> (₹${a.pricePerCall}/hit)`).join('\n')
         : '';
 
+    const checkoutUrl = `https://api.karviontechnologies.in/pay/${order.orderId}`;
     const text = order.paymentLinkUrl
       ? [
           `💳 <b>PAYMENT ORDER READY</b> ✨`,
@@ -291,23 +292,33 @@ export class TelegramBotService {
           `🧾 Order ID: <code>${order.orderId}</code>`,
           `💰 Amount to Pay: <b>${order.currency} ${order.amount}</b>`,
           `🔗 Razorpay Link: ${order.paymentLinkUrl}`,
+          `⚡ Live Checkout &amp; UPI QR: ${checkoutUrl}`,
           calcPreview,
           '',
-          `✅ <b>After paying, send your UTR/Reference:</b>`,
-          `<code>/paid ${order.orderId} YOUR_UTR_NUMBER</code>`,
+          `✅ <b>After paying, verify instantaneously:</b>`,
+          `<code>/paid ${order.orderId} YOUR_12_DIGIT_UTR</code>`,
         ]
           .filter(Boolean)
           .join('\n')
-      : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}.`;
+      : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}.\n⚡ Checkout: ${checkoutUrl}`;
 
     const markup = order.paymentLinkUrl
       ? {
           inline_keyboard: [
-            [{ text: `💸 Pay ${order.currency} ${order.amount} via Razorpay.me`, url: order.paymentLinkUrl }],
-            [{ text: '📊 Check My Balance', callback_data: 'menu:status' }, { text: '🏠 Menu', callback_data: 'menu:home' }],
+            [{ text: `💸 Pay ${order.currency} ${order.amount} via Razorpay`, url: order.paymentLinkUrl }],
+            [{ text: '🌐 Open UPI QR & Instant Verify', url: checkoutUrl }],
+            [
+              { text: '⚡ Verify Payment Now', callback_data: `verify_order:${order.orderId}` },
+              { text: '📊 My Balance', callback_data: 'menu:status' },
+            ],
           ],
         }
-      : undefined;
+      : {
+          inline_keyboard: [
+            [{ text: '🌐 Open UPI QR & Instant Verify', url: checkoutUrl }],
+            [{ text: '⚡ Verify Payment Now', callback_data: `verify_order:${order.orderId}` }],
+          ],
+        };
 
     if (adminChatId) {
       await this.sendMessage(
@@ -333,7 +344,7 @@ export class TelegramBotService {
     return { text, markup };
   }
 
-  private static async notifyOrderFulfilled(res: { order: any; provisionedKey?: string; creditsGranted?: number }) {
+  static async notifyOrderFulfilled(res: { order: any; provisionedKey?: string; creditsGranted?: number }) {
     const order = res.order;
     const targetChatId =
       order.metadata?.telegramChatId ||
@@ -487,6 +498,22 @@ export class TelegramBotService {
             : list.map((a) => `📢 <b>${a.title}</b> (${a.severity})\n${a.message}`).join('\n\n');
         await this.answerCallback(cb.id, 'Announcements');
         await this.sendMessage(chatId, msgText);
+        return { handled: true, reply: msgText };
+      }
+      if (data.startsWith('verify_order:')) {
+        const orderId = data.slice(13);
+        const { PaymentVerificationService } = await import('./paymentVerification.service.js');
+        const v = await PaymentVerificationService.verifyOrderInstant(orderId);
+        await this.answerCallback(cb.id, v.verified ? 'Payment confirmed!' : 'Pending verification');
+        const msgText = v.verified
+          ? `✅ <b>INSTANT PAYMENT CONFIRMED!</b>\n🧾 Order: <code>${orderId}</code>\n💰 Amount: <b>${v.order.currency} ${v.order.amount}</b>\n🏦 New Balance: <b>${v.walletBalance ?? v.order.amount}</b>`
+          : `⏳ <b>Order <code>${orderId}</code></b>: ${v.message}\n\nSend <code>/paid ${orderId} YOUR_12_DIGIT_UTR</code> after paying via UPI.`;
+        await this.sendMessage(chatId, msgText, {
+          inline_keyboard: [
+            [{ text: '🌐 Open Checkout & QR', url: `https://api.karviontechnologies.in/pay/${orderId}` }],
+            [{ text: '📊 My Balance', callback_data: 'menu:status' }],
+          ],
+        });
         return { handled: true, reply: msgText };
       }
 
@@ -645,41 +672,24 @@ export class TelegramBotService {
         }
       } else if (cmd === '/paid') {
         const orderId = parts[1];
-        const ref = parts.slice(2).join(' ') || 'PAID_BY_CLIENT';
+        const ref = parts.slice(2).join(' ').trim();
         if (!orderId) {
-          reply = '🧾 Usage: <code>/paid ord_xxxx YOUR_UTR_NUMBER</code>';
+          reply = '🧾 Usage: <code>/paid ord_xxxx YOUR_12_DIGIT_UTR</code>';
         } else {
-          const order = await PaymentOrder.findOne({ orderId });
-          if (!order) {
-            reply = `❌ Order <code>${orderId}</code> not found.`;
-          } else if (order.status === 'paid') {
-            reply = `✅ Order <code>${orderId}</code> is already approved &amp; credited!`;
+          const { PaymentVerificationService } = await import('./paymentVerification.service.js');
+          const verification = await PaymentVerificationService.verifyOrderInstant(orderId, ref || undefined);
+          if (verification.verified) {
+            const keyInfo = verification.provisionedKey ? `\n🔑 API Key: <code>${verification.provisionedKey}</code>` : '';
+            const creditNote = verification.creditsGranted ? ` (${verification.creditsGranted} credits)` : '';
+            reply = `✅ <b>PAYMENT CONFIRMED INSTANTANEOUSLY!</b> 🎉\n🧾 Order: <code>${orderId}</code>\n💰 Credited: <b>${verification.order.currency} ${verification.order.amount}</b>${creditNote}\n🏦 Balance: <b>${verification.walletBalance ?? verification.order.amount}</b>${keyInfo}`;
           } else {
-            order.providerPaymentId = ref;
-            await order.save();
-            reply = `⏳ Payment reference <code>${ref}</code> submitted for <code>${orderId}</code>!\nAdmin has been notified and will approve your credits shortly.`;
-            if (cfg.adminChatId) {
-              await this.sendMessage(
-                cfg.adminChatId,
-                [
-                  `🔔 <b>PAYMENT CLAIMED BY CLIENT!</b>`,
-                  `━━━━━━━━━━━━━━━━━━━━━━`,
-                  `👤 Client: <b>${order.customerUsername || chatId}</b>`,
-                  `💰 Amount: <b>${order.currency} ${order.amount}</b>`,
-                  `🧾 Order: <code>${order.orderId}</code>`,
-                  `🏦 UTR / Ref: <code>${ref}</code>`,
-                ].join('\n'),
-                {
-                  inline_keyboard: [
-                    [
-                      { text: `✅ Approve ${order.currency} ${order.amount}`, callback_data: `approve_order:${order.orderId}` },
-                      { text: '❌ Reject', callback_data: `reject_order:${order.orderId}` },
-                    ],
-                  ],
-                }
-              );
-            }
+            reply = `⏳ Reference <code>${ref || 'submitted'}</code> recorded for <code>${orderId}</code>!\n${verification.message}`;
           }
+          replyMarkup = {
+            inline_keyboard: [
+              [{ text: '📊 My Balance', callback_data: 'menu:status' }, { text: '🌐 Checkout Receipt', url: `https://api.karviontechnologies.in/pay/${orderId}` }],
+            ],
+          };
         }
       } else if (cmd === '/announcements') {
         const list = await Announcement.find({ status: 'active', targetScope: 'global' })

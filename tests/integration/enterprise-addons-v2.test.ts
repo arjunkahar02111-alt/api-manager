@@ -329,4 +329,69 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
     await UpstreamResilience.recordSuccess('https://primary.example.com');
     expect(await UpstreamResilience.isCircuitOpen('https://primary.example.com', route)).toBe(false);
   });
+
+  it('8. Public /api/v1/pay checkout, UPI SMS Alert Webhook, and instant UTR verification should confirm instantaneously and block replay', async () => {
+    // 8a. Public checkout config
+    const cfgRes = await request(app).get('/api/v1/pay/config');
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.body.data.razorpayMeUrl).toBe('https://razorpay.me/@arjunkahar');
+
+    // 8b. Create public checkout order for existing API key (INR 120)
+    const ord1Res = await request(app)
+      .post('/api/v1/pay/orders')
+      .send({ apiKey: customerRawKey, amount: 120 });
+    expect(ord1Res.status).toBe(201);
+    const ord1Id = ord1Res.body.data.orderId;
+    expect(ord1Res.body.data.status).toBe('created');
+
+    // 8c. Unauthorized UPI alert webhook should fail with 401
+    const unauthAlert = await request(app)
+      .post('/api/v1/webhooks/payments/upi-alert')
+      .send({ rawText: 'INR 120.00 credited via UPI Ref No 434098765432' });
+    expect(unauthAlert.status).toBe(401);
+
+    // 8d. Signed UPI bank SMS alert webhook matches pending INR 120 order instantaneously
+    const smsRes = await request(app)
+      .post('/api/v1/webhooks/payments/upi-alert')
+      .set('x-webhook-secret', 'karvion_payment_webhook_secret')
+      .send({
+        rawText: `Dear Customer, INR 120.00 credited to your A/c XXXX1234 via UPI Ref No 434098765432 (${ord1Id}) -SBI`,
+      });
+    expect(smsRes.status).toBe(200);
+    expect(smsRes.body.data.matched).toBe(true);
+    expect(smsRes.body.data.verification.verified).toBe(true);
+
+    const status1 = await request(app).get(`/api/v1/pay/orders/${ord1Id}`);
+    expect(status1.status).toBe(200);
+    expect(status1.body.data.status).toBe('paid');
+    expect(status1.body.data.utr).toBe('434098765432');
+
+    // 8e. Record a pre-arrived BankCreditEvent first, then user verifies on /pay/:id/verify with 12-digit UTR
+    const preCreditRes = await request(app)
+      .post('/api/v1/webhooks/payments/upi-alert')
+      .set('x-webhook-secret', 'karvion_payment_webhook_secret')
+      .send({ utr: '501298765433', amount: 250, currency: 'INR', sender: 'HDFC' });
+    expect(preCreditRes.status).toBe(200);
+
+    const ord2Res = await request(app)
+      .post('/api/v1/pay/orders')
+      .send({ apiKey: customerRawKey, amount: 250 });
+    expect(ord2Res.status).toBe(201);
+    const ord2Id = ord2Res.body.data.orderId;
+
+    // Replay check: reusing UTR from ord1 must be blocked!
+    const replayRes = await request(app)
+      .post(`/api/v1/pay/orders/${ord2Id}/verify`)
+      .send({ utr: '434098765432' });
+    expect(replayRes.status).toBe(400);
+
+    // Instant UTR verify against recorded bank credit succeeds immediately
+    const instantVerifyRes = await request(app)
+      .post(`/api/v1/pay/orders/${ord2Id}/verify`)
+      .send({ utr: '501298765433' });
+    expect(instantVerifyRes.status).toBe(200);
+    expect(instantVerifyRes.body.data.verified).toBe(true);
+    expect(instantVerifyRes.body.data.status).toBe('paid');
+    expect(instantVerifyRes.body.data.utr).toBe('501298765433');
+  });
 });

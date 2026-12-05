@@ -7,6 +7,7 @@ import { seedInitialData } from './database/seed.js';
 import { SocketService } from './services/socket.service.js';
 import { HostingService } from './services/hosting.service.js';
 import { TelegramBotService } from './services/telegramBot.service.js';
+import { PaymentVerificationService } from './services/paymentVerification.service.js';
 
 async function bootstrap() {
   console.log('==================================================');
@@ -44,9 +45,10 @@ async function bootstrap() {
       console.log(`[Bootstrap] Health endpoint available at http://localhost:${config.port}/health`);
     });
 
-    // 5. Initialize Socket.IO Telemetry Engine & Telegram Command Bot
+    // 5. Initialize Socket.IO Telemetry Engine, Telegram Command Bot, & Instant Payment Poller
     SocketService.initialize(server);
     TelegramBotService.startPolling().catch(() => {});
+    PaymentVerificationService.startBackgroundPolling();
 
     // Graceful Shutdown
     const shutdown = async (signal: string) => {
@@ -54,6 +56,7 @@ async function bootstrap() {
       server.close(async () => {
         console.log('[Shutdown] HTTP server closed.');
         TelegramBotService.stopPolling();
+        PaymentVerificationService.stopBackgroundPolling();
         await disconnectDatabase();
         await closeRedis();
         console.log('[Shutdown] Database and Redis connections closed. Exiting.');

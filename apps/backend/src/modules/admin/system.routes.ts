@@ -35,6 +35,8 @@ router.get('/integrations', requireSuperAdmin, async (_req, res, next) => {
       razorpay: {
         configured: Boolean(rzp.keyId && rzp.keySecret),
         razorpayMeUrl: rzp.razorpayMeUrl,
+        upiVpa: rzp.upiVpa,
+        upiPayeeName: rzp.upiPayeeName,
         keyIdMasked: mask(rzp.keyId),
         hasKeySecret: Boolean(rzp.keySecret),
         hasWebhookSecret: Boolean(rzp.webhookSecret),
@@ -83,6 +85,12 @@ router.put('/integrations', requireSuperAdmin, async (req: AuthenticatedAdminReq
       }
       if (typeof razorpay.genericWebhookSecret === 'string' && razorpay.genericWebhookSecret.trim()) {
         await SettingsService.setSecret('generic_payment_webhook_secret', razorpay.genericWebhookSecret.trim(), 'Generic Payment Webhook Secret', actor);
+      }
+      if (typeof razorpay.upiVpa === 'string') {
+        await SettingsService.setSecret('upi_vpa', razorpay.upiVpa.trim(), 'Merchant UPI VPA for Instant QR', actor);
+      }
+      if (typeof razorpay.upiPayeeName === 'string' && razorpay.upiPayeeName.trim()) {
+        await SettingsService.setSecret('upi_payee_name', razorpay.upiPayeeName.trim(), 'Merchant UPI Payee Name', actor);
       }
     }
 

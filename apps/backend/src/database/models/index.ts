@@ -30,4 +30,5 @@ export * from './AutomationAuditLog.js';
 export * from './DeveloperProfile.js';
 export * from './WalletTransaction.js';
 export * from './PaymentOrder.js';
+export * from './BankCreditEvent.js';
 

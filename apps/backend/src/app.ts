@@ -38,6 +38,7 @@ import publicDeveloperProfileRoutes from './modules/public/developerProfile.rout
 import publicStatusRoutes from './modules/public/status.routes.js';
 import publicTelegramRoutes from './modules/public/telegram.routes.js';
 import publicBillingWebhookRoutes from './modules/public/billingWebhook.routes.js';
+import publicPayRoutes from './modules/public/pay.routes.js';
 import announcementAckRoutes from './modules/customer/announcementAck.routes.js';
 
 // Customer route imports
@@ -120,7 +121,14 @@ app.use(
 
 app.use(compression());
 app.use(cookieParser(config.security.cookieSecret));
-app.use(express.json({ limit: '10mb' }));
+app.use(
+  express.json({
+    limit: '10mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(wafMiddleware);
 app.use(requestLogger);
@@ -181,6 +189,7 @@ app.use('/api/v1/developer-profile', publicDeveloperProfileRoutes);
 app.use('/api/v1/status', publicStatusRoutes);
 app.use('/api/v1/telegram', publicTelegramRoutes);
 app.use('/api/v1/webhooks/payments', publicBillingWebhookRoutes);
+app.use('/api/v1/pay', publicPayRoutes);
 app.use('/api/v1/announcements', announcementAckRoutes);
 
 // Customer API Routes

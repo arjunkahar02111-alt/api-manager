@@ -14,6 +14,18 @@ import { NotificationService } from './notification.service.js';
 import { SocketService } from './socket.service.js';
 
 export class BillingService {
+  static buildUpiUri(vpa: string, payeeName: string, amount: number, orderId: string): string {
+    const params = new URLSearchParams({
+      pa: vpa.trim(),
+      pn: (payeeName || 'Karvion Technologies').trim(),
+      am: Number(amount).toFixed(2),
+      cu: 'INR',
+      tr: orderId,
+      tn: `Karvion ${orderId}`,
+    });
+    return `upi://pay?${params.toString()}`;
+  }
+
   private static async invalidateCustomerKeyCache(customerId: string): Promise<void> {
     const activeKey = await ApiKey.findOne({ customerId, status: 'active' }).lean();
     if (activeKey) {
@@ -124,7 +136,13 @@ export class BillingService {
     const rzpCfg = await SettingsService.getRazorpayConfig();
 
     let paymentLinkUrl = '';
+    let razorpayPaymentLinkId: string | undefined;
+    let upiUri: string | undefined;
     let provider: 'razorpay' | 'razorpay_me' | 'generic_webhook' = 'generic_webhook';
+
+    if (rzpCfg.upiVpa && currency === 'INR') {
+      upiUri = this.buildUpiUri(rzpCfg.upiVpa, rzpCfg.upiPayeeName, params.amount, orderId);
+    }
 
     if (rzpCfg.keyId && rzpCfg.keySecret) {
       try {
@@ -151,6 +169,7 @@ export class BillingService {
         const data = (await resp.body.json()) as any;
         if (resp.statusCode >= 200 && resp.statusCode < 300 && data?.short_url) {
           paymentLinkUrl = data.short_url;
+          razorpayPaymentLinkId = data.id;
           provider = 'razorpay';
         }
       } catch (err: any) {
@@ -176,6 +195,8 @@ export class BillingService {
       purpose: params.purpose,
       extendDays: params.extendDays || 30,
       paymentLinkUrl: paymentLinkUrl || undefined,
+      upiUri,
+      razorpayPaymentLinkId,
       metadata: params.metadata,
       status: 'created',
       createdBy,
@@ -192,6 +213,7 @@ export class BillingService {
   ) {
     let provisionedKey: string | undefined;
     let creditsGranted: number | undefined;
+    let walletBalance: number | undefined;
     const targetCustomerId = order.customerId;
 
     if (order.purpose === 'new_key_provision' && !targetCustomerId) {
@@ -222,8 +244,10 @@ export class BillingService {
       order.customerId = created._id.toString();
       await order.save();
       provisionedKey = rawKey;
-      if (calcOpts?.costPerHit && calcOpts.costPerHit > 0) {
-        creditsGranted = Math.floor(order.amount / calcOpts.costPerHit);
+      walletBalance = created.walletBalance;
+      const effectiveCost = calcOpts?.costPerHit || order.metadata?.costPerHit;
+      if (effectiveCost && effectiveCost > 0) {
+        creditsGranted = Math.floor(order.amount / effectiveCost);
       }
       await WalletTransaction.create({
         customerId: created._id.toString(),
@@ -233,8 +257,8 @@ export class BillingService {
         currency: order.currency,
         description: `Initial balance from ${order.orderId}${creditsGranted ? ` (${creditsGranted} credits)` : ''}`,
         referenceId: providerPaymentId || order.orderId,
-        apiId: calcOpts?.apiId,
-        costPerHit: calcOpts?.costPerHit,
+        apiId: calcOpts?.apiId || order.metadata?.apiId,
+        costPerHit: effectiveCost,
         creditsGranted,
         createdBy: sourceLabel,
       });
@@ -246,6 +270,7 @@ export class BillingService {
           cust.expiresAt = new Date(baseTime + (order.extendDays || 30) * 86400000);
           if (cust.status === 'expired') cust.status = 'active';
           await cust.save();
+          walletBalance = cust.walletBalance;
           await this.invalidateCustomerKeyCache(cust._id.toString());
         }
       } else {
@@ -260,8 +285,23 @@ export class BillingService {
           costPerHit: calcOpts?.costPerHit || order.metadata?.costPerHit,
         });
         creditsGranted = adj.creditsGranted;
+        walletBalance = adj.customer.walletBalance;
       }
     }
+
+    SocketService.emitOrderUpdate(order.orderId, 'payment:confirmed', {
+      orderId: order.orderId,
+      status: 'paid',
+      amount: order.amount,
+      currency: order.currency,
+      utr: order.utr,
+      providerPaymentId: order.providerPaymentId,
+      verificationSource: order.verificationSource || sourceLabel,
+      creditsGranted,
+      walletBalance,
+      provisionedKey,
+      paidAt: order.paidAt || new Date(),
+    });
 
     NotificationService.notify({
       type: 'PAYMENT_RECEIVED',
@@ -271,7 +311,7 @@ export class BillingService {
       metadata: { orderId: order.orderId, customerId: order.customerId },
     }).catch(() => {});
 
-    return { order, provisionedKey, creditsGranted };
+    return { order, provisionedKey, creditsGranted, walletBalance };
   }
 
   static async markOrderPaid(
@@ -279,20 +319,33 @@ export class BillingService {
     approvedBy: string,
     referenceId?: string,
     overrideAmount?: number,
-    calcOpts?: { apiId?: string; costPerHit?: number }
+    calcOpts?: { apiId?: string; costPerHit?: number; utr?: string; verificationSource?: string }
   ) {
     const order = await PaymentOrder.findOne({ orderId });
     if (!order) throw new NotFoundError(`Payment order ${orderId} not found`);
     if (order.status === 'paid') return { alreadyProcessed: true, order };
+
+    if (calcOpts?.utr) {
+      const conflict = await PaymentOrder.findOne({
+        utr: calcOpts.utr,
+        status: 'paid',
+        orderId: { $ne: orderId },
+      }).lean();
+      if (conflict) {
+        throw new ValidationError(`UTR ${calcOpts.utr} has already been used for order ${conflict.orderId}`);
+      }
+      order.utr = calcOpts.utr;
+    }
 
     if (overrideAmount !== undefined && overrideAmount > 0) {
       order.amount = overrideAmount;
     }
     order.status = 'paid';
     order.paidAt = new Date();
+    order.verificationSource = calcOpts?.verificationSource || `admin:${approvedBy}`;
     if (referenceId) order.providerPaymentId = referenceId;
     if (calcOpts?.apiId || calcOpts?.costPerHit) {
-      order.metadata = { ...(order.metadata || {}), ...calcOpts };
+      order.metadata = { ...(order.metadata || {}), ...(calcOpts.apiId ? { apiId: calcOpts.apiId } : {}), ...(calcOpts.costPerHit ? { costPerHit: calcOpts.costPerHit } : {}) };
     }
     await order.save();
 
@@ -345,6 +398,7 @@ export class BillingService {
     // Extract normalized order/payment info from Razorpay or Generic payload
     let orderId = payload?.orderId || payload?.reference_id;
     let providerPaymentId = payload?.paymentId || payload?.transactionId;
+    let utr = payload?.utr ? String(payload.utr).trim() : undefined;
     let amount = Number(payload?.amount || 0);
     let customerId = payload?.customerId;
     let customerUsername = payload?.customerUsername;
@@ -356,6 +410,7 @@ export class BillingService {
       const notes = entity?.notes || {};
       orderId = notes.karvion_order_id || entity?.reference_id || orderId;
       providerPaymentId = entity?.id || providerPaymentId;
+      utr = entity?.acquirer_data?.rrn || entity?.acquirer_data?.upi_transaction_id || utr;
       if (entity?.amount) amount = Number(entity.amount) / 100;
       customerId = notes.customer_id || customerId;
       customerUsername = notes.customer_username || customerUsername;
@@ -363,6 +418,9 @@ export class BillingService {
     }
 
     let order = orderId ? await PaymentOrder.findOne({ orderId }) : null;
+    if (!order && providerPaymentId) {
+      order = await PaymentOrder.findOne({ providerPaymentId, status: 'paid' });
+    }
     if (order && order.status === 'paid') {
       return { alreadyProcessed: true, order };
     }
@@ -378,6 +436,8 @@ export class BillingService {
         purpose,
         extendDays,
         providerPaymentId,
+        utr,
+        verificationSource: `webhook:${provider}`,
         status: 'paid',
         paidAt: new Date(),
         createdBy: `webhook:${provider}`,
@@ -386,6 +446,8 @@ export class BillingService {
       order.status = 'paid';
       order.paidAt = new Date();
       order.providerPaymentId = providerPaymentId;
+      if (utr) order.utr = utr;
+      order.verificationSource = `webhook:${provider}`;
       if (customerId && !order.customerId) order.customerId = customerId;
       await order.save();
     }

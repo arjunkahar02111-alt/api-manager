@@ -175,9 +175,19 @@ export const AdminPayments: React.FC = () => {
 
   return (
     <div className="p-8 space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">Manual Payment Verification</h1>
-        <p className="text-xs text-gray-400 mt-1">Review wire transfers, manual receipts, and approve customer validity</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">Payments &amp; Instant Credit System</h1>
+          <p className="text-xs text-gray-400 mt-1">Real-time UPI/Razorpay orders, per-hit credit calculator, and manual verification</p>
+        </div>
+        <a
+          href="/pay"
+          target="_blank"
+          rel="noreferrer"
+          className="px-3.5 py-2 bg-[#100D17] border border-[#2A1A4A] hover:border-[#A020F0] text-xs font-mono text-[#C77DFF] uppercase font-bold"
+        >
+          Open Public Instant Checkout (/pay)
+        </a>
       </div>
 
       <div className="bg-[#111A2B] border border-[#1E2D4A] rounded-2xl overflow-hidden shadow-xl">

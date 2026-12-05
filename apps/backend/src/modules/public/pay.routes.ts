@@ -1,0 +1,197 @@
+import { Router } from 'express';
+import { hashApiKey, sendSuccess, ValidationError, NotFoundError } from '@arjun/shared';
+import { ApiCatalog, ApiKey, Customer, PaymentOrder, WalletTransaction } from '../../database/models/index.js';
+import { BillingService } from '../../services/billing.service.js';
+import { PaymentVerificationService } from '../../services/paymentVerification.service.js';
+import { SettingsService } from '../../services/settings.service.js';
+
+const router = Router();
+
+router.get('/config', async (_req, res, next) => {
+  try {
+    const [rzpCfg, activeApis] = await Promise.all([
+      SettingsService.getRazorpayConfig(),
+      ApiCatalog.find({ status: 'active' })
+        .select('_id name slug gatewayPath pricePerCall category')
+        .sort({ pricePerCall: -1, name: 1 })
+        .lean(),
+    ]);
+
+    return sendSuccess(res, {
+      razorpayMeUrl: rzpCfg.razorpayMeUrl,
+      hasRazorpayApi: Boolean(rzpCfg.keyId && rzpCfg.keySecret),
+      hasUpiVpa: Boolean(rzpCfg.upiVpa),
+      upiPayeeName: rzpCfg.upiPayeeName,
+      telegramBotUrl: 'https://t.me/Apimanagerarjunbot?start=topup',
+      apis: activeApis.map((a) => ({
+        id: a._id.toString(),
+        name: a.name,
+        slug: a.slug,
+        gatewayPath: a.gatewayPath,
+        pricePerCall: Number(a.pricePerCall || 0),
+        category: a.category,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/orders', async (req, res, next) => {
+  try {
+    const { apiKey, username, amount, apiId, purpose } = req.body || {};
+    const parsedAmount = Number(amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 10 || parsedAmount > 500000) {
+      throw new ValidationError('Amount must be between INR 10 and INR 500000');
+    }
+
+    let customerId: string | undefined;
+    let customerUsername: string | undefined = typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : undefined;
+    let resolvedPurpose: 'wallet_topup' | 'plan_renewal' | 'new_key_provision' =
+      purpose === 'plan_renewal' ? 'plan_renewal' : 'new_key_provision';
+
+    if (typeof apiKey === 'string' && apiKey.trim()) {
+      const keyHash = hashApiKey(apiKey.trim());
+      const keyDoc = await ApiKey.findOne({ keyHash, status: 'active' }).lean();
+      const customer = keyDoc
+        ? await Customer.findById(keyDoc.customerId).lean()
+        : await Customer.findOne({ sandboxKeyHash: keyHash, sandboxEnabled: true }).lean();
+
+      if (!customer || customer.status === 'deleted') {
+        throw new ValidationError('Invalid or inactive API key. Leave blank to provision a new account key.');
+      }
+      customerId = customer._id.toString();
+      customerUsername = customer.username;
+      resolvedPurpose = purpose === 'plan_renewal' ? 'plan_renewal' : 'wallet_topup';
+    }
+
+    let selectedApi: any = null;
+    if (typeof apiId === 'string' && apiId.trim()) {
+      selectedApi = await ApiCatalog.findById(apiId.trim()).lean();
+    }
+
+    const costPerHit = selectedApi && Number(selectedApi.pricePerCall) > 0 ? Number(selectedApi.pricePerCall) : undefined;
+    const order = await BillingService.createPaymentOrder(
+      {
+        customerId,
+        customerUsername,
+        amount: parsedAmount,
+        currency: 'INR',
+        purpose: resolvedPurpose,
+        extendDays: 30,
+        metadata: {
+          source: 'public_checkout',
+          ...(selectedApi ? { apiId: selectedApi._id.toString(), apiSlug: selectedApi.slug } : {}),
+          ...(costPerHit ? { costPerHit } : {}),
+        },
+      },
+      'public_checkout'
+    );
+
+    const estimatedCredits = costPerHit ? Math.floor(parsedAmount / costPerHit) : undefined;
+    return sendSuccess(
+      res,
+      {
+        orderId: order.orderId,
+        amount: order.amount,
+        currency: order.currency,
+        status: order.status,
+        provider: order.provider,
+        paymentLinkUrl: order.paymentLinkUrl,
+        upiUri: order.upiUri,
+        customerUsername: order.customerUsername,
+        purpose: order.purpose,
+        costPerHit,
+        estimatedCredits,
+        createdAt: order.createdAt,
+      },
+      'Payment order created',
+      201
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/orders/:orderId', async (req, res, next) => {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+    if (req.query.check === '1') {
+      await PaymentVerificationService.verifyOrderInstant(orderId).catch(() => {});
+    }
+
+    const order = await PaymentOrder.findOne({ orderId }).lean();
+    if (!order) {
+      throw new NotFoundError(`Payment order ${orderId} not found`);
+    }
+
+    let walletBalance: number | undefined;
+    let creditsGranted: number | undefined;
+    if (order.status === 'paid') {
+      const [cust, tx] = await Promise.all([
+        order.customerId ? Customer.findById(order.customerId).select('walletBalance username').lean() : null,
+        WalletTransaction.findOne({ referenceId: order.providerPaymentId || order.orderId }).sort({ createdAt: -1 }).lean(),
+      ]);
+      walletBalance = cust?.walletBalance;
+      creditsGranted =
+        tx?.creditsGranted ||
+        (order.metadata?.costPerHit ? Math.floor(order.amount / Number(order.metadata.costPerHit)) : undefined);
+    }
+
+    return sendSuccess(res, {
+      orderId: order.orderId,
+      amount: order.amount,
+      currency: order.currency,
+      status: order.status,
+      provider: order.provider,
+      paymentLinkUrl: order.paymentLinkUrl,
+      upiUri: order.upiUri,
+      utr: order.utr,
+      submittedUtr: order.metadata?.utr,
+      providerPaymentId: order.providerPaymentId,
+      verificationSource: order.verificationSource,
+      customerUsername: order.customerUsername,
+      purpose: order.purpose,
+      costPerHit: order.metadata?.costPerHit,
+      creditsGranted,
+      walletBalance,
+      createdAt: order.createdAt,
+      paidAt: order.paidAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/orders/:orderId/verify', async (req, res, next) => {
+  try {
+    const orderId = String(req.params.orderId || '').trim();
+    const ref = typeof req.body?.utr === 'string' ? req.body.utr : typeof req.body?.reference === 'string' ? req.body.reference : '';
+    const result = await PaymentVerificationService.verifyOrderInstant(orderId, ref || undefined);
+    return sendSuccess(
+      res,
+      {
+        verified: result.verified,
+        alreadyPaid: result.alreadyPaid,
+        status: result.status,
+        source: result.source,
+        message: result.message,
+        orderId: result.order?.orderId,
+        amount: result.order?.amount,
+        currency: result.order?.currency,
+        utr: result.order?.utr || result.order?.metadata?.utr,
+        providerPaymentId: result.order?.providerPaymentId,
+        creditsGranted: result.creditsGranted,
+        walletBalance: result.walletBalance,
+        provisionedKey: result.provisionedKey,
+        hasAutoProvider: result.hasAutoProvider,
+        paidAt: result.order?.paidAt,
+      },
+      result.message
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;

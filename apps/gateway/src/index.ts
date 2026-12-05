@@ -393,10 +393,11 @@ app.all('/v1*', async (req, res) => {
         statusCode = 402;
         errorCode = 'INSUFFICIENT_WALLET_BALANCE';
         const payUrl = process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar';
+        const checkoutUrl = 'https://api.karviontechnologies.in/pay';
         const botUrl = 'https://t.me/Apimanagerarjunbot?start=topup';
         return res.status(402).json(buildGatewayErrorResponse({
           code: 'INSUFFICIENT_WALLET_BALANCE',
-          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}. Pay via ${payUrl} or top up on Telegram ${botUrl}`,
+          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}. Pay & instant-verify at ${checkoutUrl} or ${payUrl} or Telegram ${botUrl}`,
           developerTag: customer.developerTag,
           reqLeft: 0,
           reqTotal: customer.dailyRequestLimit,
@@ -407,6 +408,7 @@ app.all('/v1*', async (req, res) => {
             wallet_balance: customer.walletBalance ?? 0,
             cost_per_hit: callPrice,
             currency: customer.currency || 'INR',
+            instant_checkout_url: checkoutUrl,
             payment_url: payUrl,
             telegram_bot: botUrl,
           },

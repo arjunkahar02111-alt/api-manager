@@ -10,6 +10,7 @@ import { DeveloperProfileModal } from './components/DeveloperProfileModal';
 import { CommandPalette } from './components/CommandPalette';
 import { Login } from './pages/Login';
 import { PublicStatusPage } from './pages/Status';
+import { PublicPayPage } from './pages/Pay';
 import { LoadingBrand } from './components/branding';
 import { useUI } from './context/UIContext';
 
@@ -62,6 +63,8 @@ const AdminLayout: React.FC = () => {
             <Route path="/admin/audit" element={<AdminAudit />} />
             <Route path="/admin/maintenance" element={<AdminMaintenance />} />
             <Route path="/status" element={<PublicStatusPage />} />
+            <Route path="/pay" element={<PublicPayPage />} />
+            <Route path="/pay/:orderId" element={<PublicPayPage />} />
             <Route path="*" element={<Navigate to="/admin/overview" replace />} />
           </Routes>
         </main>
@@ -85,6 +88,8 @@ export const App: React.FC = () => {
     return (
       <Routes>
         <Route path="/status" element={<PublicStatusPage />} />
+            <Route path="/pay" element={<PublicPayPage />} />
+            <Route path="/pay/:orderId" element={<PublicPayPage />} />
         <Route path="/login" element={<Login />} />
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>

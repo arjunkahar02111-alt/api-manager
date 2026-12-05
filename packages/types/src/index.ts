@@ -752,7 +752,11 @@ export interface IPaymentOrder {
   purpose: 'wallet_topup' | 'plan_renewal' | 'new_key_provision';
   extendDays?: number;
   paymentLinkUrl?: string;
+  upiUri?: string;
+  razorpayPaymentLinkId?: string;
   providerPaymentId?: string;
+  utr?: string;
+  verificationSource?: string;
   status: 'created' | 'paid' | 'failed' | 'expired';
   metadata?: Record<string, any>;
   createdBy: string;

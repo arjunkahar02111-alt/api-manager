@@ -31,10 +31,23 @@ class SocketManager {
           socket.join(`customer:${customerId}`);
         }
       });
+
+      socket.on('subscribe:order', (orderId: string) => {
+        if (orderId) {
+          socket.join(`order:${orderId}`);
+        }
+      });
     });
 
     this.startMetricsLoop();
     console.log('[SocketService] Real-time Socket.IO telemetry engine online.');
+  }
+
+  emitOrderUpdate(orderId: string, event: string, payload: any) {
+    if (this.io && orderId) {
+      this.io.to(`order:${orderId}`).emit(event, payload);
+      this.io.to('admin-telemetry').emit(event, payload);
+    }
   }
 
   broadcastToAdmin(event: string, payload: any) {
