@@ -247,9 +247,10 @@ export class TelegramBotService {
             ? [
                 `💳 <b>Pay ${order.currency} ${order.amount} via Razorpay</b>`,
                 `Link: ${order.paymentLinkUrl}`,
+                `Amount to enter: <b>${order.currency} ${order.amount}</b>`,
                 `Order ID: <code>${order.orderId}</code>`,
                 '',
-                `After paying real money, send:`,
+                `After paying, send:`,
                 `<code>/paid ${order.orderId} YOUR_UTR_OR_REF</code>`,
               ].join('\n')
             : `📝 Order <code>${order.orderId}</code> created for ${order.currency} ${order.amount}.`;

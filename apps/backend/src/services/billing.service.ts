@@ -128,8 +128,7 @@ export class BillingService {
     if (!paymentLinkUrl && rzpCfg.razorpayMeUrl) {
       const base = rzpCfg.razorpayMeUrl.trim().replace(/\/+$/, '');
       const normalized = base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`;
-      const amtStr = Number.isInteger(params.amount) ? String(params.amount) : params.amount.toFixed(2);
-      paymentLinkUrl = `${normalized}/${amtStr}`;
+      paymentLinkUrl = normalized;
       provider = 'razorpay_me';
     }
 

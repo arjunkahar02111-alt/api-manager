@@ -132,7 +132,7 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       .send({ customerId, amount: 499, currency: 'INR', purpose: 'wallet_topup' });
     expect(rzpMeOrder.status).toBe(201);
     expect(rzpMeOrder.body.data.provider).toBe('razorpay_me');
-    expect(rzpMeOrder.body.data.paymentLinkUrl).toBe('https://razorpay.me/@arjunkahar/499');
+    expect(rzpMeOrder.body.data.paymentLinkUrl).toBe('https://razorpay.me/@arjunkahar');
 
     const markPaidRes = await request(app)
       .post(`/api/v1/admin/billing/orders/${rzpMeOrder.body.data.orderId}/mark-paid`)
@@ -220,7 +220,7 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       const topupRes = await TelegramBotService.processUpdate({
         message: { chat: { id: 777888999 }, from: { username: 'newbuyer' }, text: '/topup 500' },
       });
-      expect(topupRes.reply).toContain('https://razorpay.me/@arjunkahar/500');
+      expect(topupRes.reply).toContain('https://razorpay.me/@arjunkahar');
       const orderMatch = topupRes.reply!.match(/ord_[a-f0-9]+/);
       expect(orderMatch).not.toBeNull();
       const ordId = orderMatch![0];
