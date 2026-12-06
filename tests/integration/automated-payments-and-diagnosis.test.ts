@@ -361,10 +361,11 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
     expect(intCheck.body.data.razorpay.upiVpa).toBe('arjun@okaxis');
   });
 
-  it('8. Real Razorpay.me Quoted-Printable UTF-8 email (=E2=82=B9 1<span>.00</span>) should decode and auto-credit multiple sequential orders', async () => {
+  it('8. Real Razorpay.me Quoted-Printable UTF-8 email (=E2=82=B9 1<span>.00</span> + customer +91 phone) should decode pay_ ID cleanly and auto-credit multiple sequential orders', async () => {
     const rawRzpMime = [
       '<div><span>=E2=82=B9 1</span><span>.00</span> Payment Successful</div>',
       '<div>Payment Id pay_RealTestRzp111 Amount =E2=82=B9 1<span>.00</span></div>',
+      '<div>Customer Details void@razorpay.com &nbsp; +917872804557</div>',
     ].join('\n');
     const cleanEmailText = extractEmailReadableText(rawRzpMime);
     expect(cleanEmailText).toContain('₹ 1 .00');
@@ -372,6 +373,7 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
     const parsed = PaymentVerificationService.parseBankSms(cleanEmailText);
     expect(parsed.amount).toBe(1);
     expect(parsed.utr).toBe('pay_RealTestRzp111');
+    expect(parsed.utr).not.toBe('917872804557');
 
     // Create 2 sequential ₹1 pending orders (reproducing user paying twice without clearing earlier pending order)
     const ordA = await request(app).post('/api/v1/pay/orders').send({ username: 'double_pay_user', amount: 1 });

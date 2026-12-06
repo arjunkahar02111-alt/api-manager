@@ -9,8 +9,9 @@ const router = Router();
 
 router.get('/config', async (_req, res, next) => {
   try {
-    const [rzpCfg, tokenFormula, activeApis] = await Promise.all([
+    const [rzpCfg, imapCfg, tokenFormula, activeApis] = await Promise.all([
       SettingsService.getRazorpayConfig(),
+      SettingsService.getImapAlertConfig(),
       SettingsService.getTokenFormula(),
       ApiCatalog.find({ status: 'active' })
         .select('_id name slug gatewayPath pricePerCall category')
@@ -25,6 +26,7 @@ router.get('/config', async (_req, res, next) => {
       hasCashfreeApi: Boolean(rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey),
       cashfreeEnv: rzpCfg.cashfreeEnv,
       hasUpiVpa: Boolean(rzpCfg.upiVpa),
+      hasImapAutoReader: Boolean(imapCfg.enabled && imapCfg.user && imapCfg.password),
       upiPayeeName: rzpCfg.upiPayeeName,
       tokenFormula,
       telegramBotUrl: 'https://t.me/Apimanagerarjunbot?start=topup',

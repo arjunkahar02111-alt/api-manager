@@ -28,6 +28,7 @@ export class PaymentVerificationService {
   private static seenImapUids = new Set<string>();
   private static lastImapSyncAt: string | null = null;
   private static lastImapSyncStatus = 'Not synced yet';
+  private static imapSyncInFlight: Promise<{ scanned: number; credited: number; matched: number }> | null = null;
 
   static getImapStatus() {
     return {
@@ -69,13 +70,20 @@ export class PaymentVerificationService {
     const amtMatch = text.match(/(?:INR|Rs\.?|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
     const amount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : undefined;
 
+    // Strip mobile numbers (+91xxxxxxxxxx / 0091xxxxxxxxxx) before scanning for unlabeled 12-digit UTRs
+    const textWithoutPhones = text.replace(/(?:\+91|0091)[\s-]*[6-9]\d{9}\b/g, ' ');
+
     const labeledUtrMatch = text.match(
       /(?:UTR|RRN|UPI\s*Ref(?:\s*No)?|Ref(?:\s*No)?|IMPS|UPI)\s*[:\/#-]*\s*([0-9]{12})\b/i
     );
-    const any12Match = text.match(/\b([0-9]{12})\b/);
     const rzpPayIdMatch = text.match(/\b(pay_[A-Za-z0-9]{10,24})\b/);
     const alphaRefMatch = text.match(/(?:Ref(?:\s*No)?|Txn\s*Id|Transaction\s*Id)\s*[:\/#-]*\s*([A-Za-z0-9_-]{10,24})\b/i);
-    const utr = labeledUtrMatch?.[1] || any12Match?.[1] || rzpPayIdMatch?.[1] || alphaRefMatch?.[1];
+    const rawAny12Match = textWithoutPhones.match(/\b([0-9]{12})\b/);
+    // Guard against bare 91 + 10-digit Indian mobile numbers masquerading as 12-digit UTRs
+    const safeAny12 =
+      rawAny12Match?.[1] && !/^91[6-9]\d{9}$/.test(rawAny12Match[1]) ? rawAny12Match[1] : undefined;
+
+    const utr = labeledUtrMatch?.[1] || rzpPayIdMatch?.[1] || alphaRefMatch?.[1] || safeAny12;
 
     const ordMatch = text.match(/\b(ord_[a-f0-9]{16})\b/i);
     const orderId = ordMatch?.[1]?.toLowerCase();
@@ -652,61 +660,76 @@ export class PaymentVerificationService {
   }
 
   static async syncImapCreditEmails(): Promise<{ scanned: number; credited: number; matched: number }> {
-    const imapCfg = await SettingsService.getImapAlertConfig();
-    if (!imapCfg.enabled || !imapCfg.user || !imapCfg.password) {
-      return { scanned: 0, credited: 0, matched: 0 };
+    if (this.imapSyncInFlight) {
+      return this.imapSyncInFlight;
     }
 
-    let credited = 0;
-    let matched = 0;
-    try {
-      const emails = await ImapAlertReaderService.fetchRecentUnreadCreditEmails(imapCfg, 15);
-      const redis = getRedisClient();
-      for (const email of emails) {
-        const cacheKey = `${imapCfg.user}:${email.uid}`;
-        if (this.seenImapUids.has(cacheKey)) continue;
-        try {
-          const alreadySeen = await redis.get(`imap:uid:${cacheKey}`);
-          if (alreadySeen) {
-            this.seenImapUids.add(cacheKey);
-            continue;
-          }
-        } catch {}
-
-        const parsed = this.parseBankSms(email.bodyText);
-        if (parsed.amount && parsed.utr) {
-          const res = await this.ingestBankCreditEvent({
-            utr: parsed.utr,
-            amount: parsed.amount,
-            sender: email.from,
-            source: 'email_imap_auto',
-            rawText: email.bodyText,
-            orderIdHint: parsed.orderId,
-          }).catch(() => null);
-          if (res) {
-            credited += 1;
-            if (res.matched) matched += 1;
-          }
-        }
-
-        this.seenImapUids.add(cacheKey);
-        if (this.seenImapUids.size > 1000) {
-          const first = this.seenImapUids.values().next().value;
-          if (first) this.seenImapUids.delete(first);
-        }
-        try {
-          await redis.set(`imap:uid:${cacheKey}`, '1', 'EX', 86400 * 7);
-        } catch {}
+    const runSync = async () => {
+      const imapCfg = await SettingsService.getImapAlertConfig();
+      if (!imapCfg.enabled || !imapCfg.user || !imapCfg.password) {
+        return { scanned: 0, credited: 0, matched: 0 };
       }
 
-      this.lastImapSyncAt = new Date().toISOString();
-      this.lastImapSyncStatus = `Synced (${emails.length} unread scanned, ${matched} order(s) auto-confirmed)`;
-      return { scanned: emails.length, credited, matched };
-    } catch (err: any) {
-      this.lastImapSyncAt = new Date().toISOString();
-      this.lastImapSyncStatus = `Error: ${err?.message || 'IMAP sync failed'}`;
-      return { scanned: 0, credited: 0, matched: 0 };
-    }
+      let credited = 0;
+      let matched = 0;
+      try {
+        const emails = await ImapAlertReaderService.fetchRecentUnreadCreditEmails(imapCfg, 25);
+        const redis = getRedisClient();
+        for (const email of emails) {
+          const cacheKey = `${imapCfg.user}:${email.uid}`;
+          if (this.seenImapUids.has(cacheKey)) continue;
+          try {
+            const alreadySeen = await redis.get(`imap:v2:uid:${cacheKey}`);
+            if (alreadySeen) {
+              this.seenImapUids.add(cacheKey);
+              continue;
+            }
+          } catch {}
+
+          const looksLikePaymentEmail =
+            /\b(razorpay|cashfree|credited|payment\s+successful|payment\s+received|upi\s*ref|utr|rrn|deposited|imps|neft|rtgs)\b/i.test(
+              `${email.from} ${email.subject} ${email.bodyText}`
+            );
+          const parsed = looksLikePaymentEmail ? this.parseBankSms(email.bodyText) : {};
+          if (parsed.amount && parsed.utr) {
+            const res = await this.ingestBankCreditEvent({
+              utr: parsed.utr,
+              amount: parsed.amount,
+              sender: email.from,
+              source: 'email_imap_auto',
+              rawText: email.bodyText,
+              orderIdHint: parsed.orderId,
+            }).catch(() => null);
+            if (res) {
+              credited += 1;
+              if (res.matched) matched += 1;
+            }
+          }
+
+          this.seenImapUids.add(cacheKey);
+          if (this.seenImapUids.size > 1000) {
+            const first = this.seenImapUids.values().next().value;
+            if (first) this.seenImapUids.delete(first);
+          }
+          try {
+            await redis.set(`imap:v2:uid:${cacheKey}`, '1', 'EX', 86400 * 7);
+          } catch {}
+        }
+
+        this.lastImapSyncAt = new Date().toISOString();
+        this.lastImapSyncStatus = `Synced (${emails.length} recent checked, ${matched} order(s) auto-confirmed)`;
+        return { scanned: emails.length, credited, matched };
+      } catch (err: any) {
+        this.lastImapSyncAt = new Date().toISOString();
+        this.lastImapSyncStatus = `Error: ${err?.message || 'IMAP sync failed'}`;
+        return { scanned: 0, credited: 0, matched: 0 };
+      } finally {
+        this.imapSyncInFlight = null;
+      }
+    };
+
+    this.imapSyncInFlight = runSync();
+    return this.imapSyncInFlight;
   }
 
   static verifyGenericOrUpiSignature(rawBody: string, secret: string, sigHeader?: string, directSecretHeader?: string): boolean {
