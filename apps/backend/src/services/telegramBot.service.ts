@@ -19,13 +19,47 @@ import { CustomerService } from './customer.service.js';
 import { BillingService } from './billing.service.js';
 import { getRedisClient } from './redis.service.js';
 
+interface PendingCheckoutContext {
+  awaitingAmount?: boolean;
+  customerId?: string;
+  apiId?: string;
+  apiSlug?: string;
+  separateKey?: boolean;
+}
+
 export class TelegramBotService {
   private static pollingActive = false;
   private static pollOffset = 0;
   private static pollTimer: NodeJS.Timeout | null = null;
   private static pollAbort: AbortController | null = null;
-  private static awaitingCustomAmountChats = new Set<string>();
+  private static pendingContextByChat = new Map<string, PendingCheckoutContext>();
   private static processedUpdateKeys = new Set<string>();
+
+  private static async getCheckoutContext(chatId: string): Promise<PendingCheckoutContext> {
+    const local = this.pendingContextByChat.get(chatId);
+    try {
+      const raw = await getRedisClient().get(`tg:checkout_ctx:${chatId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as PendingCheckoutContext;
+        return { ...(local || {}), ...parsed };
+      }
+    } catch {}
+    return local || {};
+  }
+
+  private static async setCheckoutContext(chatId: string, ctx: PendingCheckoutContext): Promise<void> {
+    this.pendingContextByChat.set(chatId, ctx);
+    try {
+      await getRedisClient().set(`tg:checkout_ctx:${chatId}`, JSON.stringify(ctx), 'EX', 600);
+    } catch {}
+  }
+
+  private static async clearCheckoutContext(chatId: string): Promise<void> {
+    this.pendingContextByChat.delete(chatId);
+    try {
+      await getRedisClient().del(`tg:checkout_ctx:${chatId}`);
+    } catch {}
+  }
 
   private static async claimUpdateOnce(key: string): Promise<boolean> {
     if (!key) return true;
@@ -170,18 +204,21 @@ export class TelegramBotService {
 
     const keyboard: any[][] = [
       [
-        { text: '💳 Buy Tokens (QR / Pay)', callback_data: 'menu:buy' },
-        { text: '📊 My APIs, Tokens & Payments', callback_data: 'menu:status' },
+        { text: '💳 Buy Tokens (QR / ₹1+)', callback_data: 'menu:buy' },
+        { text: '🆕 Buy New API & Key', callback_data: 'menu:buy_api' },
       ],
       [
+        { text: '📊 My APIs, Keys & Tokens', callback_data: 'menu:status' },
         { text: '🔌 My Purchased APIs', callback_data: 'menu:myapis' },
-        { text: '🧾 My Payment History', callback_data: 'menu:payments' },
       ],
       [
+        { text: '🧾 My Payment History', callback_data: 'menu:payments' },
         { text: '⚡ All API Rates', callback_data: 'menu:apis' },
+      ],
+      [
+        { text: '🔑 Link API Key', callback_data: 'menu:link' },
         { text: '📢 Announcements', callback_data: 'menu:announcements' },
       ],
-      [{ text: '🔑 Link My API Key', callback_data: 'menu:link' }],
     ];
 
     if (isAdmin) {
@@ -235,8 +272,42 @@ export class TelegramBotService {
     };
   }
 
+  private static async getLinkedCustomers(chatId: string): Promise<any[]> {
+    const direct = await Customer.find({ telegramChatId: chatId, status: { $ne: 'deleted' } })
+      .sort({ createdAt: 1 })
+      .lean();
+    if (direct.length === 0) return [];
+
+    // Also include sibling keys sharing the same non-placeholder email so all APIs of this user stay unified
+    const realEmails = Array.from(
+      new Set(
+        direct
+          .map((c) => String(c.email || '').trim().toLowerCase())
+          .filter((e) => e && !e.endsWith('@client.internal') && !e.endsWith('@karviontechnologies.in'))
+      )
+    );
+    const allCustomers =
+      realEmails.length > 0
+        ? await Customer.find({
+            status: { $ne: 'deleted' },
+            $or: [{ telegramChatId: chatId }, { email: { $in: realEmails } }],
+          })
+            .sort({ createdAt: 1 })
+            .lean()
+        : direct;
+
+    const ids = allCustomers.map((c) => c._id);
+    const activeKeys = await ApiKey.find({ customerId: { $in: ids }, status: 'active' }).lean();
+    const keyMap = new Map(activeKeys.map((k) => [k.customerId.toString(), k.keyPrefix]));
+    return allCustomers.map((c) => ({
+      ...c,
+      keyPrefix: keyMap.get(c._id.toString()) || null,
+    }));
+  }
+
   private static async getLinkedCustomer(chatId: string) {
-    return Customer.findOne({ telegramChatId: chatId, status: { $ne: 'deleted' } }).lean();
+    const list = await this.getLinkedCustomers(chatId);
+    return list[0] || null;
   }
 
   private static async getCustomerAccessibleApis(cust: any) {
@@ -259,61 +330,89 @@ export class TelegramBotService {
   }
 
   private static async buildClientStatusText(chatId: string): Promise<{ text: string; markup: Record<string, any> }> {
-    const cust = await this.getLinkedCustomer(chatId);
-    if (!cust) {
+    const linkedList = await this.getLinkedCustomers(chatId);
+    if (linkedList.length === 0) {
       return {
-        text: '🔗 <b>No API Key Linked Yet</b>\n\nLink your key with:\n<code>/link arjun_live_YOUR_KEY</code>\n\nOr buy a new key + tokens automatically right now 👇',
+        text: '🔗 <b>No API Key Linked Yet</b>\n\nLink your key(s) permanently with:\n<code>/link arjun_live_YOUR_KEY</code>\n\nOr buy an API &amp; tokens automatically right now (from ₹1) 👇',
         markup: {
           inline_keyboard: [
             [
-              { text: '💳 Buy New Key + Tokens', callback_data: 'menu:buy' },
-              { text: '🏠 Main Menu', callback_data: 'menu:home' },
+              { text: '🆕 Buy New API & Key', callback_data: 'menu:buy_api' },
+              { text: '💳 Buy Tokens (₹1+)', callback_data: 'menu:buy' },
             ],
+            [{ text: '🏠 Main Menu', callback_data: 'menu:home' }],
           ],
         },
       };
     }
 
     const today = new Date().toISOString().slice(0, 10);
-    const [dailyAgg, accessibleApis, paidOrders, formula] = await Promise.all([
+    const customerIds = linkedList.map((c) => c._id.toString());
+    const [dailyAgg, paidOrders, formula, perCustomerApis] = await Promise.all([
       UsageDaily.aggregate([
-        { $match: { customerId: cust._id.toString(), date: today } },
+        { $match: { customerId: { $in: customerIds }, date: today } },
         { $group: { _id: null, count: { $sum: '$requestCount' } } },
       ]),
-      this.getCustomerAccessibleApis(cust),
-      PaymentOrder.find({ customerId: cust._id.toString(), status: 'paid' }).sort({ paidAt: -1 }).lean(),
+      PaymentOrder.find({ customerId: { $in: customerIds }, status: 'paid' }).sort({ paidAt: -1 }).lean(),
       SettingsService.getTokenFormula(),
+      Promise.all(linkedList.map((c) => this.getCustomerAccessibleApis(c))),
     ]);
 
     const usedToday = dailyAgg[0]?.count || 0;
-    const walletBal = Number(cust.walletBalance ?? 0);
-    const tokenBalance = Number((cust as any).credits ?? Math.floor(walletBal));
+    const totalTokens = linkedList.reduce(
+      (sum, c) => sum + Number((c as any).credits ?? Math.floor(c.walletBalance ?? 0)),
+      0
+    );
     const totalPaidInr = paidOrders.reduce((sum, o) => sum + Number(o.amount || 0), 0);
-    const statusIcon = cust.status === 'active' ? '🟢' : cust.status === 'suspended' ? '⛔' : '⏰';
+
+    // Deduplicate API list across all linked keys while preserving which key accesses each API
+    const apiEntries: { api: any; cust: any }[] = [];
+    const seenApiIds = new Set<string>();
+    perCustomerApis.forEach((apis, idx) => {
+      const c = linkedList[idx];
+      for (const api of apis) {
+        const key = `${api._id.toString()}:${c._id.toString()}`;
+        if (!seenApiIds.has(key)) {
+          seenApiIds.add(key);
+          apiEntries.push({ api, cust: c });
+        }
+      }
+    });
 
     const lines = [
-      `📊 <b>LINKED API ACCOUNT — ${cust.username}</b>`,
+      `📊 <b>YOUR PERMANENT API ACCOUNT (${linkedList.length} Key${linkedList.length > 1 ? 's' : ''})</b>`,
       '━━━━━━━━━━━━━━━━━━━━━━',
-      `${statusIcon} Status: <b>${cust.status.toUpperCase()}</b>`,
-      `🪙 <b>API Tokens Left:</b> <b>${tokenBalance} Tokens</b>`,
-      `💳 <b>Total Payments Made:</b> <b>${cust.currency || 'INR'} ${totalPaidInr}</b> (${paidOrders.length} orders)`,
-      `🧮 <b>Conversion Rate:</b> ₹${formula.inrPerToken} = 1 Token`,
+      `🪙 <b>Total API Tokens Left:</b> <b>${totalTokens} Tokens</b>`,
+      `💳 <b>Total Payments Made:</b> <b>INR ${totalPaidInr}</b> (${paidOrders.length} orders)`,
+      `🧮 <b>Conversion Rate:</b> ₹${formula.inrPerToken} = 1 Token (Min ₹${formula.minPaymentInr})`,
       `📈 Requests Used Today: <b>${usedToday}</b>`,
-      `📅 Key Expiry: <b>${formatExpiryDate(cust.expiresAt)}</b>`,
       '',
-      `🔌 <b>Purchased / Unlocked APIs (${accessibleApis.length}):</b>`,
+      '🔑 <b>Linked Keys:</b>',
     ];
 
-    if (accessibleApis.length === 0) {
-      lines.push('• No active APIs assigned to this key.');
+    for (const c of linkedList.slice(0, 6)) {
+      const statusIcon = c.status === 'active' ? '🟢' : c.status === 'suspended' ? '⛔' : '⏰';
+      const tok = Number((c as any).credits ?? Math.floor(c.walletBalance ?? 0));
+      lines.push(
+        `${statusIcon} <b>${c.username}</b> (<code>${c.keyPrefix || 'key'}...</code>) — <b>${tok} tokens</b> • Exp: ${formatExpiryDate(c.expiresAt)}`
+      );
+    }
+
+    lines.push('', `🔌 <b>All Purchased / Unlocked APIs (${apiEntries.length}):</b>`);
+    if (apiEntries.length === 0) {
+      lines.push('• No active APIs assigned yet.');
     } else {
-      for (const api of accessibleApis.slice(0, 8)) {
+      for (const { api, cust } of apiEntries.slice(0, 8)) {
         const rate = Number(api.pricePerCall || 0);
-        const estTokens = rate > 0 ? Math.floor(walletBal / rate) : tokenBalance;
-        lines.push(`• <b>${api.name}</b> (<code>/v1${api.gatewayPath}</code>) — ${estTokens} calls left`);
+        const custBal = Number(cust.walletBalance ?? 0);
+        const custTok = Number((cust as any).credits ?? Math.floor(custBal));
+        const estTokens = rate > 0 ? Math.floor(custBal / rate) : custTok;
+        lines.push(
+          `• <b>${api.name}</b> (<code>/v1${api.gatewayPath}</code>) [${cust.username}] — <b>${estTokens}</b> calls`
+        );
       }
-      if (accessibleApis.length > 8) {
-        lines.push(`  …and ${accessibleApis.length - 8} more (tap My Purchased APIs)`);
+      if (apiEntries.length > 8) {
+        lines.push(`  …and ${apiEntries.length - 8} more (tap My Purchased APIs)`);
       }
     }
 
@@ -322,38 +421,50 @@ export class TelegramBotService {
       markup: {
         inline_keyboard: [
           [
-            { text: '💳 Buy More Tokens (QR)', callback_data: 'menu:buy' },
-            { text: '🔌 My Purchased APIs', callback_data: 'menu:myapis' },
+            { text: '💳 Buy Tokens (₹1+ QR)', callback_data: 'menu:buy' },
+            { text: '🆕 Buy New API & Key', callback_data: 'menu:buy_api' },
           ],
           [
-            { text: '🧾 My Payment History', callback_data: 'menu:payments' },
-            { text: '🏠 Main Menu', callback_data: 'menu:home' },
+            { text: '🔌 My Purchased APIs', callback_data: 'menu:myapis' },
+            { text: '🧾 Payment History', callback_data: 'menu:payments' },
           ],
+          [{ text: '🏠 Main Menu', callback_data: 'menu:home' }],
         ],
       },
     };
   }
 
   private static async buildMyApisText(chatId: string): Promise<{ text: string; markup: Record<string, any> }> {
-    const cust = await this.getLinkedCustomer(chatId);
-    if (!cust) {
+    const linkedList = await this.getLinkedCustomers(chatId);
+    if (linkedList.length === 0) {
       return this.buildClientStatusText(chatId);
     }
-    const apis = await this.getCustomerAccessibleApis(cust);
-    const tokenBalance = Number((cust as any).credits ?? Math.floor(cust.walletBalance ?? 0));
+    const perCustomerApis = await Promise.all(linkedList.map((c) => this.getCustomerAccessibleApis(c)));
+    const allItems: { api: any; cust: any }[] = [];
+    perCustomerApis.forEach((apis, idx) => {
+      for (const api of apis) {
+        allItems.push({ api, cust: linkedList[idx] });
+      }
+    });
+
+    const totalTokens = linkedList.reduce(
+      (sum, c) => sum + Number((c as any).credits ?? Math.floor(c.walletBalance ?? 0)),
+      0
+    );
     const lines = [
-      `🔌 <b>YOUR PURCHASED &amp; UNLOCKED APIS (${apis.length})</b>`,
+      `🔌 <b>ALL YOUR PURCHASED &amp; UNLOCKED APIS (${allItems.length})</b>`,
       '━━━━━━━━━━━━━━━━━━━━━━',
-      `👤 Account: <b>${cust.username}</b> | 🪙 Tokens: <b>${tokenBalance}</b>`,
+      `🔑 Linked Keys: <b>${linkedList.length}</b> | 🪙 Total Tokens: <b>${totalTokens}</b>`,
       '',
     ];
-    if (apis.length === 0) {
+    if (allItems.length === 0) {
       lines.push('No APIs assigned yet.');
     } else {
-      for (const api of apis.slice(0, 15)) {
+      for (const { api, cust } of allItems.slice(0, 15)) {
         const rate = Number(api.pricePerCall || 0);
+        const tok = Number((cust as any).credits ?? Math.floor(cust.walletBalance ?? 0));
         lines.push(
-          `• <b>${api.name}</b>\n  URL: <code>https://api.karviontechnologies.in/v1${api.gatewayPath}</code>\n  Cost: <b>${rate > 0 ? `₹${rate}/hit` : '1 Token/call'}</b>`
+          `• <b>${api.name}</b>\n  Key: <code>${cust.keyPrefix || cust.username}...</code> (${tok} tokens)\n  URL: <code>https://api.karviontechnologies.in/v1${api.gatewayPath}</code>\n  Cost: <b>${rate > 0 ? `₹${rate}/hit` : '1 Token/call'}</b>`
         );
       }
     }
@@ -363,28 +474,34 @@ export class TelegramBotService {
         inline_keyboard: [
           [
             { text: '💳 Buy Tokens', callback_data: 'menu:buy' },
-            { text: '📊 Full Overview', callback_data: 'menu:status' },
+            { text: '🆕 Buy Another API', callback_data: 'menu:buy_api' },
           ],
+          [{ text: '📊 Full Overview', callback_data: 'menu:status' }],
         ],
       },
     };
   }
 
   private static async buildMyPaymentsText(chatId: string): Promise<{ text: string; markup: Record<string, any> }> {
-    const cust = await this.getLinkedCustomer(chatId);
-    if (!cust) {
+    const linkedList = await this.getLinkedCustomers(chatId);
+    if (linkedList.length === 0) {
       return this.buildClientStatusText(chatId);
     }
+    const customerIds = linkedList.map((c) => c._id.toString());
     const [orders, txs] = await Promise.all([
-      PaymentOrder.find({ customerId: cust._id.toString() }).sort({ createdAt: -1 }).limit(10).lean(),
-      WalletTransaction.find({ customerId: cust._id.toString(), type: { $ne: 'debit' } }).sort({ createdAt: -1 }).limit(5).lean(),
+      PaymentOrder.find({ customerId: { $in: customerIds } }).sort({ createdAt: -1 }).limit(12).lean(),
+      WalletTransaction.find({ customerId: { $in: customerIds }, type: { $ne: 'debit' } }).sort({ createdAt: -1 }).limit(8).lean(),
     ]);
     const paidOrders = orders.filter((o) => o.status === 'paid');
     const totalPaid = paidOrders.reduce((s, o) => s + Number(o.amount || 0), 0);
+    const totalTokens = linkedList.reduce(
+      (sum, c) => sum + Number((c as any).credits ?? Math.floor(c.walletBalance ?? 0)),
+      0
+    );
     const lines = [
-      `🧾 <b>PAYMENT &amp; TOKEN HISTORY — ${cust.username}</b>`,
+      `🧾 <b>PAYMENT &amp; TOKEN HISTORY (${linkedList.length} Key${linkedList.length > 1 ? 's' : ''})</b>`,
       '━━━━━━━━━━━━━━━━━━━━━━',
-      `💰 Total Paid: <b>${cust.currency || 'INR'} ${totalPaid}</b> | 🪙 Current Tokens: <b>${Number((cust as any).credits ?? Math.floor(cust.walletBalance ?? 0))}</b>`,
+      `💰 Total Paid: <b>INR ${totalPaid}</b> | 🪙 Current Tokens: <b>${totalTokens}</b>`,
       '',
     ];
     if (orders.length === 0 && txs.length === 0) {
@@ -406,7 +523,7 @@ export class TelegramBotService {
       markup: {
         inline_keyboard: [
           [
-            { text: '💳 Add Tokens (QR)', callback_data: 'menu:buy' },
+            { text: '💳 Add Tokens (₹1+ QR)', callback_data: 'menu:buy' },
             { text: '📊 Full Overview', callback_data: 'menu:status' },
           ],
         ],
@@ -414,66 +531,145 @@ export class TelegramBotService {
     };
   }
 
-  private static async buildBuyPresetsMenu(): Promise<{ text: string; markup: Record<string, any> }> {
-    const formula = await SettingsService.getTokenFormula();
-    const previewAmts = [50, 100, 250, 500, 1000];
+  private static async buildBuyPresetsMenu(
+    chatId?: string,
+    opts?: { apiName?: string; apiId?: string; separateKey?: boolean }
+  ): Promise<{ text: string; markup: Record<string, any> }> {
+    const [formula, linkedList] = await Promise.all([
+      SettingsService.getTokenFormula(),
+      chatId ? this.getLinkedCustomers(chatId) : Promise.resolve([]),
+    ]);
+    const previewAmts = [1, 10, 50, 100, 500];
     const calcLines = await Promise.all(
       previewAmts.map(async (amt) => {
         const c = await SettingsService.calculateTokensForAmount(amt);
-        return `• ₹${amt} → <b>${c.tokens} Tokens</b>`;
+        return `• ₹${amt} → <b>${c.tokens} Token${c.tokens === 1 ? '' : 's'}</b>`;
       })
     );
 
+    const inlineKeyboard: any[][] = [
+      [
+        { text: '₹1', callback_data: 'buy:1' },
+        { text: '₹10', callback_data: 'buy:10' },
+        { text: '₹50', callback_data: 'buy:50' },
+      ],
+      [
+        { text: '₹100 ⭐', callback_data: 'buy:100' },
+        { text: '₹500 🔥', callback_data: 'buy:500' },
+        { text: '✏️ Custom ₹ Amount', callback_data: 'buy:custom' },
+      ],
+    ];
+
+    if (linkedList.length > 1 && !opts?.separateKey) {
+      inlineKeyboard.push(
+        linkedList.slice(0, 4).map((c) => ({
+          text: `🔑 Topup: ${c.username}`,
+          callback_data: `select_key:${c._id.toString()}`,
+        }))
+      );
+    }
+
+    inlineKeyboard.push([
+      { text: '🆕 Buy Another API (New Key)', callback_data: 'menu:buy_api' },
+      { text: '🏠 Main Menu', callback_data: 'menu:home' },
+    ]);
+
+    const headerTitle = opts?.apiName
+      ? `🆕 <b>BUY API ACCESS: ${opts.apiName}</b>`
+      : '💳 <b>AUTOMATED TOKEN CHECKOUT (QR + INSTANT VERIFY)</b>';
+
     return {
       text: [
-        '💳 <b>AUTOMATED TOKEN CHECKOUT (QR + INSTANT VERIFY)</b>',
+        headerTitle,
         '━━━━━━━━━━━━━━━━━━━━━━',
+        opts?.separateKey
+          ? '🔑 A <b>brand-new API Key</b> will be provisioned for this API &amp; permanently added to your Telegram list.'
+          : linkedList.length > 0
+            ? `👤 Linked Account: <b>${linkedList[0].username}</b> (${linkedList.length} key${linkedList.length > 1 ? 's' : ''})`
+            : '🔑 Auto-provisions a permanent API Key upon payment.',
         `🧮 <b>Formula:</b> ₹${formula.inrPerToken} = 1 API Token${formula.bonusPercent > 0 ? ` (+${formula.bonusPercent}% bonus)` : ''}`,
-        `💵 Minimum Payment: <b>₹${formula.minPaymentInr}</b>`,
+        `💵 Minimum Payment: <b>₹${formula.minPaymentInr}</b> (Type any amount directly in chat!)`,
         '',
         ...calcLines,
         '',
-        '👇 Tap an amount or enter your own custom ₹ amount:',
+        '👇 Tap an amount or just type any ₹ amount (e.g. <code>1</code>, <code>10</code>, <code>250</code>):',
       ].join('\n'),
-      markup: {
-        inline_keyboard: [
-          [
-            { text: '₹50', callback_data: 'buy:50' },
-            { text: '₹100 ⭐', callback_data: 'buy:100' },
-            { text: '₹250', callback_data: 'buy:250' },
-          ],
-          [
-            { text: '₹500 🔥', callback_data: 'buy:500' },
-            { text: '₹1000 💎', callback_data: 'buy:1000' },
-            { text: '✏️ Custom ₹ Amount', callback_data: 'buy:custom' },
-          ],
-          [{ text: '🏠 Main Menu', callback_data: 'menu:home' }],
-        ],
-      },
+      markup: { inline_keyboard: inlineKeyboard },
+    };
+  }
+
+  private static async buildBuyApiSelectorMenu(): Promise<{ text: string; markup: Record<string, any> }> {
+    const apis = await ApiCatalog.find({ status: 'active' }).sort({ name: 1 }).limit(12).lean();
+    const rows: any[][] = [];
+    for (let i = 0; i < apis.length; i += 2) {
+      const row = [
+        {
+          text: `🔌 ${apis[i].name.slice(0, 20)}`,
+          callback_data: `pick_new_api:${apis[i]._id.toString()}`,
+        },
+      ];
+      if (apis[i + 1]) {
+        row.push({
+          text: `🔌 ${apis[i + 1].name.slice(0, 20)}`,
+          callback_data: `pick_new_api:${apis[i + 1]._id.toString()}`,
+        });
+      }
+      rows.push(row);
+    }
+    rows.push([{ text: '⭐ All Active APIs (Separate Key)', callback_data: 'pick_new_api:all' }]);
+    rows.push([{ text: '🏠 Main Menu', callback_data: 'menu:home' }]);
+
+    return {
+      text: [
+        '🆕 <b>BUY ANOTHER API WITH SEPARATE KEY</b>',
+        '━━━━━━━━━━━━━━━━━━━━━━',
+        'Select any API below to unlock it with a dedicated API key and permanently add it to your Telegram API list:',
+      ].join('\n'),
+      markup: { inline_keyboard: rows },
     };
   }
 
   private static async createTopupOrderForChat(
     chatId: string,
     tgUsernameRaw: string | undefined,
-    amt: number
+    amt: number,
+    overrideCtx?: PendingCheckoutContext
   ): Promise<{ text: string; markup?: Record<string, any> }> {
-    const cust = await this.getLinkedCustomer(chatId);
+    const ctx = overrideCtx || (await this.getCheckoutContext(chatId));
+    const linkedList = await this.getLinkedCustomers(chatId);
+    const selectedCust = ctx.customerId
+      ? linkedList.find((c) => c._id.toString() === ctx.customerId) || linkedList[0]
+      : linkedList[0];
     const tgUsername = (tgUsernameRaw || `tg_${chatId}`).replace(/[^a-zA-Z0-9_-]/g, '');
+
+    let apiDoc: any = null;
+    if (ctx.apiId && mongoose.Types.ObjectId.isValid(ctx.apiId)) {
+      apiDoc = await ApiCatalog.findById(ctx.apiId).lean();
+    }
+
+    const useSeparateKey = Boolean(ctx.separateKey) || !selectedCust;
+    const purpose: 'wallet_topup' | 'new_key_provision' = useSeparateKey ? 'new_key_provision' : 'wallet_topup';
+    const costPerHit = apiDoc && Number(apiDoc.pricePerCall) > 0 ? Number(apiDoc.pricePerCall) : undefined;
 
     const order = await BillingService.createPaymentOrder(
       {
-        customerId: cust?._id?.toString(),
-        customerUsername: cust?.username || tgUsername,
+        customerId: selectedCust?._id?.toString(),
+        customerUsername: selectedCust?.username || tgUsername,
         amount: amt,
-        currency: cust?.currency || 'INR',
-        purpose: cust ? 'wallet_topup' : 'new_key_provision',
-        metadata: { telegramChatId: chatId, telegramUser: tgUsername },
+        currency: selectedCust?.currency || 'INR',
+        purpose,
+        metadata: {
+          telegramChatId: chatId,
+          telegramUser: tgUsername,
+          ...(ctx.separateKey ? { separateKey: true } : {}),
+          ...(apiDoc ? { apiId: apiDoc._id.toString(), apiSlug: apiDoc.slug } : {}),
+          ...(costPerHit ? { costPerHit } : {}),
+        },
       },
-      `telegram:${cust?.username || tgUsername}`
+      `telegram:${selectedCust?.username || tgUsername}`
     );
 
-    const tokenCalc = await SettingsService.calculateTokensForAmount(amt);
+    const tokenCalc = await SettingsService.calculateTokensForAmount(amt, costPerHit);
     const checkoutUrl = `https://api.karviontechnologies.in/pay/${order.orderId}`;
     const qrPayload = order.qrCodeData || order.upiUri || order.paymentLinkUrl || checkoutUrl;
 
@@ -481,12 +677,14 @@ export class TelegramBotService {
       '💳 <b>AUTOMATED PAYMENT &amp; QR READY</b> ⚡',
       '━━━━━━━━━━━━━━━━━━━━━━',
       `🧾 Order ID: <code>${order.orderId}</code>`,
+      apiDoc ? `🔌 API: <b>${apiDoc.name}</b>` : '',
+      useSeparateKey ? '🔑 Mode: <b>Separate New API Key</b>' : `👤 Account: <b>${selectedCust?.username}</b>`,
       `💰 Amount: <b>${order.currency} ${order.amount}</b>`,
       `🪙 Tokens You Receive: <b>+${tokenCalc.tokens} API Tokens</b> (₹${tokenCalc.effectiveRateInr}/token)`,
       order.paymentLinkUrl ? `🔗 Instant Checkout: ${order.paymentLinkUrl}` : '',
       `🌐 Web QR &amp; Live Status: ${checkoutUrl}`,
       '',
-      '🤖 <b>100% Automated:</b> Scan QR or pay via link. No admin approval needed — tokens unlock automatically as soon as payment settles.',
+      '🤖 <b>100% Automated:</b> Scan QR or pay via link. No admin approval needed — tokens &amp; key unlock automatically as soon as payment settles.',
     ].filter(Boolean);
 
     const text = lines.join('\n');
@@ -497,9 +695,12 @@ export class TelegramBotService {
     inlineRows.push([{ text: '🌐 Open Web QR & Live Auto-Status', url: checkoutUrl }]);
     inlineRows.push([
       { text: '🔄 Check Automated Settlement', callback_data: `verify_order:${order.orderId}` },
-      { text: '📊 My Account', callback_data: 'menu:status' },
+      { text: '📊 My APIs & Keys', callback_data: 'menu:status' },
     ]);
     const markup = { inline_keyboard: inlineRows };
+
+    // Clear one-shot checkout selection after creating order cleanly
+    await this.clearCheckoutContext(chatId);
 
     // Send scannable QR photo directly in Telegram chat; fall back to text message if sendPhoto fails
     const photoSent = await this.sendQrPhoto(chatId, qrPayload, text, markup);
@@ -639,14 +840,56 @@ export class TelegramBotService {
       }
       if (data === 'menu:buy') {
         await this.answerCallback(cb.id, 'Select payment amount');
-        const buy = await this.buildBuyPresetsMenu();
+        const buy = await this.buildBuyPresetsMenu(chatId);
+        await this.sendMessage(chatId, buy.text, buy.markup);
+        return { handled: true, reply: buy.text };
+      }
+      if (data === 'menu:buy_api') {
+        await this.answerCallback(cb.id, 'Choose an API');
+        const menu = await this.buildBuyApiSelectorMenu();
+        await this.sendMessage(chatId, menu.text, menu.markup);
+        return { handled: true, reply: menu.text };
+      }
+      if (data.startsWith('pick_new_api:')) {
+        const picked = data.slice(13);
+        const apiDoc =
+          picked !== 'all' && mongoose.Types.ObjectId.isValid(picked)
+            ? await ApiCatalog.findById(picked).lean()
+            : null;
+        await this.setCheckoutContext(chatId, {
+          awaitingAmount: true,
+          separateKey: true,
+          apiId: apiDoc?._id?.toString(),
+          apiSlug: apiDoc?.slug,
+        });
+        await this.answerCallback(cb.id, apiDoc ? `Selected ${apiDoc.name}` : 'Selected All APIs');
+        const buy = await this.buildBuyPresetsMenu(chatId, {
+          apiName: apiDoc?.name || 'All Active APIs (New Key)',
+          apiId: apiDoc?._id?.toString(),
+          separateKey: true,
+        });
+        await this.sendMessage(chatId, buy.text, buy.markup);
+        return { handled: true, reply: buy.text };
+      }
+      if (data.startsWith('select_key:')) {
+        const cid = data.slice(11);
+        const existingCtx = await this.getCheckoutContext(chatId);
+        await this.setCheckoutContext(chatId, {
+          ...existingCtx,
+          customerId: cid,
+          separateKey: false,
+          awaitingAmount: true,
+        });
+        await this.answerCallback(cb.id, 'Selected key for topup');
+        const buy = await this.buildBuyPresetsMenu(chatId);
         await this.sendMessage(chatId, buy.text, buy.markup);
         return { handled: true, reply: buy.text };
       }
       if (data === 'buy:custom') {
         const formula = await SettingsService.getTokenFormula();
-        this.awaitingCustomAmountChats.add(chatId);
-        const promptText = `✏️ <b>ENTER CUSTOM AMOUNT (INR ₹)</b>\n\nReply with any number (minimum ₹${formula.minPaymentInr}), e.g. <code>250</code>.\nRate: ₹${formula.inrPerToken} = 1 Token.`;
+        const existingCtx = await this.getCheckoutContext(chatId);
+        await this.setCheckoutContext(chatId, { ...existingCtx, awaitingAmount: true });
+        const promptText = `✏️ <b>ENTER CUSTOM AMOUNT (INR ₹)</b>\n\nReply with any number (minimum ₹${formula.minPaymentInr}), e.g. <code>1</code>, <code>10</code>, or <code>250</code>.\nRate: ₹${formula.inrPerToken} = 1 Token.`;
         await this.answerCallback(cb.id, 'Type your INR amount in chat');
         await this.sendMessage(chatId, promptText);
         return { handled: true, reply: promptText };
@@ -771,20 +1014,21 @@ export class TelegramBotService {
     let replyMarkup: Record<string, any> | undefined;
 
     try {
-      // Handle custom amount reply if user clicked "Custom Amount"
-      if (!text.startsWith('/') && this.awaitingCustomAmountChats.has(chatId)) {
-        const amt = Number(text.replace(/[^0-9.]/g, ''));
+      // Accept numeric INR amounts (e.g. "1", "10", "₹50") when awaiting custom input OR typed directly as a standalone number
+      const currentCtx = await this.getCheckoutContext(chatId);
+      const numericMatch = !text.startsWith('/') ? text.match(/^(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d{1,2})?)$/i) : null;
+      if (!text.startsWith('/') && (currentCtx.awaitingAmount || numericMatch)) {
+        const amt = Number(numericMatch ? numericMatch[1] : text.replace(/[^0-9.]/g, ''));
         const formula = await SettingsService.getTokenFormula();
-        if (!isNaN(amt) && amt >= formula.minPaymentInr) {
-          this.awaitingCustomAmountChats.delete(chatId);
-          const orderView = await this.createTopupOrderForChat(chatId, msg.from?.username, amt);
+        if (!isNaN(amt) && amt >= formula.minPaymentInr && amt <= 500000) {
+          const orderView = await this.createTopupOrderForChat(chatId, msg.from?.username, amt, currentCtx);
           return { handled: true, reply: orderView.text };
         }
-        reply = `Enter a valid amount >= ₹${formula.minPaymentInr}, e.g. <code>250</code>.`;
+        reply = `Enter a valid amount between ₹${formula.minPaymentInr} and ₹500000, e.g. <code>10</code>.`;
       } else if (cmd === '/start' || cmd === '/help' || cmd === '/menu') {
         const payloadArg = (parts[1] || '').toLowerCase();
         if (payloadArg === 'topup') {
-          const buy = await this.buildBuyPresetsMenu();
+          const buy = await this.buildBuyPresetsMenu(chatId);
           reply = buy.text;
           replyMarkup = buy.markup;
         } else {
@@ -812,9 +1056,31 @@ export class TelegramBotService {
           } else {
             cust.telegramChatId = chatId;
             await cust.save();
+            // Also permanently sync any sibling keys sharing the same non-placeholder email
+            const emailStr = String(cust.email || '').trim().toLowerCase();
+            if (emailStr && !emailStr.endsWith('@client.internal') && !emailStr.endsWith('@karviontechnologies.in')) {
+              await Customer.updateMany(
+                { email: emailStr, status: { $ne: 'deleted' } },
+                { $set: { telegramChatId: chatId } }
+              );
+            }
             const statusView = await this.buildClientStatusText(chatId);
-            reply = `✅ <b>Linked to ${cust.username}!</b>\n\n${statusView.text}`;
+            reply = `✅ <b>Permanently Linked <code>${cust.username}</code>!</b>\nAll your linked APIs &amp; keys stay synced in your Telegram bot.\n\n${statusView.text}`;
             replyMarkup = statusView.markup;
+          }
+        }
+      } else if (cmd === '/unlink') {
+        const target = parts[1]?.toLowerCase();
+        if (!target) {
+          reply = 'Usage: <code>/unlink username</code>';
+        } else {
+          const cust = await Customer.findOne({ username: target, telegramChatId: chatId, status: { $ne: 'deleted' } });
+          if (!cust) {
+            reply = `❌ Linked account <code>${target}</code> not found on this chat.`;
+          } else {
+            cust.telegramChatId = undefined;
+            await cust.save();
+            reply = `🔓 Unlinked <b>${cust.username}</b> from this Telegram chat.`;
           }
         }
       } else if (cmd === '/status' || cmd === '/usage') {
@@ -833,11 +1099,11 @@ export class TelegramBotService {
         const amt = Number(parts[1]);
         const formula = await SettingsService.getTokenFormula();
         if (!parts[1]) {
-          const buy = await this.buildBuyPresetsMenu();
+          const buy = await this.buildBuyPresetsMenu(chatId);
           reply = buy.text;
           replyMarkup = buy.markup;
         } else if (isNaN(amt) || amt < formula.minPaymentInr) {
-          reply = `💳 Usage: <code>/topup 100</code> (minimum ₹${formula.minPaymentInr})`;
+          reply = `💳 Usage: <code>/topup 10</code> (minimum ₹${formula.minPaymentInr})`;
         } else {
           const orderView = await this.createTopupOrderForChat(chatId, msg.from?.username, amt);
           return { handled: true, reply: orderView.text };
@@ -949,6 +1215,34 @@ export class TelegramBotService {
           });
           const hitsNote = res.creditsGranted ? `\n🪙 Tokens Added: <b>+${res.creditsGranted} tokens</b>` : '';
           reply = `💰 Credited <b>${cust.currency || 'INR'} ${amount}</b> to <b>${cust.username}</b>.${hitsNote}\nNew balance: <b>${res.credits ?? res.customer.walletBalance} tokens</b>`;
+        }
+      } else if (cmd === '/deduct' || cmd === '/deletecredits') {
+        const uname = parts[1]?.toLowerCase();
+        const amount = Number(parts[2] ?? 0);
+        const cust = uname ? await Customer.findOne({ username: uname, status: { $ne: 'deleted' } }) : null;
+        if (!cust) {
+          reply = 'Usage: <code>/deduct username 50</code> or <code>/deletecredits username</code>';
+        } else if (cmd === '/deletecredits' && !parts[2]) {
+          await BillingService.adjustWallet({
+            customerId: cust._id.toString(),
+            amount: 0,
+            type: 'debit',
+            clearAllCredits: true,
+            description: 'All credits deleted via Telegram Admin Bot',
+            createdBy: 'telegram_admin',
+          });
+          reply = `🗑️ Deleted all credits for <b>${cust.username}</b> (New balance: <b>0 tokens</b>).`;
+        } else if (isNaN(amount) || amount <= 0) {
+          reply = 'Usage: <code>/deduct username 50</code>';
+        } else {
+          const res = await BillingService.adjustWallet({
+            customerId: cust._id.toString(),
+            amount,
+            type: 'debit',
+            description: 'Deducted via Telegram Admin Bot',
+            createdBy: 'telegram_admin',
+          });
+          reply = `➖ Deducted <b>${cust.currency || 'INR'} ${amount}</b> from <b>${cust.username}</b>.\nNew balance: <b>${res.credits ?? 0} tokens</b>`;
         }
       } else {
         reply = 'Unknown command. Tap /menu for interactive buttons.';

@@ -1,5 +1,5 @@
 import { Redis } from 'ioredis';
-import { ATOMIC_QUOTA_CHECK_AND_RESERVE_LUA, RELEASE_CONCURRENCY_LUA } from './luaScripts.js';
+import { ATOMIC_QUOTA_CHECK_AND_RESERVE_LUA, RELEASE_CONCURRENCY_LUA, REFUND_QUOTA_LUA } from './luaScripts.js';
 
 export interface QuotaReservationParams {
   customerId: string;
@@ -183,6 +183,48 @@ export class QuotaEngine {
     }
   }
 
+  /**
+   * Rolls back a pre-request quota reservation when an API request fails, returns empty/invalid output,
+   * or is served from Refresh/Duplicate Protection without incurring upstream execution.
+   */
+  async refundReservation(params: {
+    customerId: string;
+    apiId: string;
+    endpointLimit?: number;
+  }): Promise<void> {
+    try {
+      const today = new Date().toISOString().substring(0, 10);
+      const month = today.substring(0, 7);
+      const keys = [
+        `quota:${params.customerId}:daily:${today}`,
+        `quota:${params.customerId}:monthly:${month}`,
+        `quota:${params.customerId}:lifetime`,
+      ];
+      if (params.endpointLimit && params.endpointLimit > 0) {
+        keys.push(`quota:${params.customerId}:endpoint:${params.apiId}:${today}`);
+      }
+
+      const isMock =
+        this.redis.constructor.name === '_RedisMock' ||
+        this.redis.constructor.name.includes('Mock') ||
+        process.env.REDIS_MOCK === 'true';
+
+      if (isMock) {
+        for (const k of keys) {
+          const cur = Number((await this.redis.get(k)) || 0);
+          if (cur > 0) {
+            await this.redis.decr(k);
+          }
+        }
+        return;
+      }
+
+      await this.redis.eval(REFUND_QUOTA_LUA, keys.length, ...keys);
+    } catch (err) {
+      console.error('[QuotaEngine] Error refunding quota reservation:', err);
+    }
+  }
+
   async recordBandwidth(customerId: string, bytes: number): Promise<void> {
     if (bytes <= 0) return;
     try {
@@ -192,6 +234,17 @@ export class QuotaEngine {
       await this.redis.expire(bandwidthKey, 35 * 24 * 3600);
     } catch (err) {
       console.error('[QuotaEngine] Error recording bandwidth:', err);
+    }
+  }
+
+  async getRemainingDaily(customerId: string, dailyLimit: number): Promise<number | undefined> {
+    if (!dailyLimit || dailyLimit <= 0) return undefined;
+    try {
+      const today = new Date().toISOString().substring(0, 10);
+      const used = Number((await this.redis.get(`quota:${customerId}:daily:${today}`)) || 0);
+      return Math.max(0, dailyLimit - used);
+    } catch {
+      return undefined;
     }
   }
 }

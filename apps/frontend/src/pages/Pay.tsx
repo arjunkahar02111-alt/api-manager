@@ -20,7 +20,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 
-const PRESET_AMOUNTS = [50, 100, 250, 500, 1000];
+const PRESET_AMOUNTS = [1, 10, 50, 100, 250, 500, 1000];
 
 export const PublicPayPage: React.FC = () => {
   const { orderId: routeOrderId } = useParams<{ orderId?: string }>();
@@ -31,6 +31,7 @@ export const PublicPayPage: React.FC = () => {
   const [usernameInput, setUsernameInput] = useState('');
   const [amount, setAmount] = useState<number>(100);
   const [selectedApiId, setSelectedApiId] = useState<string>('');
+  const [separateKey, setSeparateKey] = useState(false);
   const [creating, setCreating] = useState(false);
 
   const [order, setOrder] = useState<any>(null);
@@ -136,7 +137,7 @@ export const PublicPayPage: React.FC = () => {
   const selectedApi = (config?.apis || []).find((a: any) => a.id === selectedApiId);
   const formulaRate = Number(config?.tokenFormula?.inrPerToken || 1);
   const formulaBonus = Number(config?.tokenFormula?.bonusPercent || 0);
-  const minPayment = Number(config?.tokenFormula?.minPaymentInr || 10);
+  const minPayment = Number(config?.tokenFormula?.minPaymentInr || 1);
   const calcHits =
     selectedApi && selectedApi.pricePerCall > 0
       ? Math.floor(Number(amount || 0) / Number(selectedApi.pricePerCall))
@@ -215,6 +216,7 @@ export const PublicPayPage: React.FC = () => {
           username: usernameInput.trim() || undefined,
           amount: Number(amount),
           apiId: selectedApiId || undefined,
+          separateKey: Boolean(separateKey && apiKeyInput.trim()),
         }),
       },
       'none'
@@ -377,6 +379,17 @@ export const PublicPayPage: React.FC = () => {
                     ))}
                   </select>
                 </div>
+              )}
+              {apiKeyInput.trim() && (
+                <label className="flex items-center gap-2 text-[11px] text-[#E9D5FF] cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={separateKey}
+                    onChange={(e) => setSeparateKey(e.target.checked)}
+                    className="accent-[#A020F0]"
+                  />
+                  <span>Generate a separate new API Key for this API (keeps both keys in your Telegram bot)</span>
+                </label>
               )}
               <div className="text-emerald-400 font-bold flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />

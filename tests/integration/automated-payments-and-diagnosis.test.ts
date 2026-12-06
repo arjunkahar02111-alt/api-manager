@@ -278,5 +278,26 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
 
     const cust = await Customer.findOne({ username: 'formula_user' }).lean();
     expect((cust as any)?.credits).toBe(50);
+
+    // 6. Reset minimum topup to ₹1, verify ₹1 checkout + Admin Add & Delete All Credits
+    const minOneRes = await request(app)
+      .put('/api/v1/admin/system/token-formula')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ inrPerToken: 1, minPaymentInr: 1, bonusPercent: 0 });
+    expect(minOneRes.status).toBe(200);
+
+    const oneRsOrd = await request(app)
+      .post('/api/v1/pay/orders')
+      .send({ username: 'one_rupee_user', amount: 1 });
+    expect(oneRsOrd.status).toBe(201);
+    expect(oneRsOrd.body.data.estimatedCredits).toBe(1);
+
+    const delCredRes = await request(app)
+      .post(`/api/v1/admin/billing/customers/${cust!._id}/wallet`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ amount: 0, type: 'debit', clearAllCredits: true, description: 'Clear all credits' });
+    expect(delCredRes.status).toBe(200);
+    expect(delCredRes.body.data.credits).toBe(0);
+    expect(delCredRes.body.data.customer.walletBalance).toBe(0);
   });
 });

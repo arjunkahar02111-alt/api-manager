@@ -106,12 +106,12 @@ export class SettingsService {
     ]);
 
     const parsedRate = Number(inrPerTokenRaw || process.env.INR_PER_TOKEN || 1);
-    const parsedMin = Number(minPaymentRaw || process.env.MIN_PAYMENT_INR || 10);
+    const parsedMin = Number(minPaymentRaw || process.env.MIN_PAYMENT_INR || 1);
     const parsedBonus = Number(bonusRaw || process.env.TOKEN_BONUS_PERCENT || 0);
 
     return {
       inrPerToken: Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 1,
-      minPaymentInr: Number.isFinite(parsedMin) && parsedMin >= 1 ? parsedMin : 10,
+      minPaymentInr: Number.isFinite(parsedMin) && parsedMin >= 1 ? parsedMin : 1,
       bonusPercent: Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 0,
     };
   }
@@ -127,7 +127,7 @@ export class SettingsService {
     const minPaymentInr =
       input.minPaymentInr !== undefined && Number.isFinite(Number(input.minPaymentInr)) && Number(input.minPaymentInr) >= 1
         ? Number(input.minPaymentInr)
-        : 10;
+        : 1;
     const bonusPercent =
       input.bonusPercent !== undefined && Number.isFinite(Number(input.bonusPercent)) && Number(input.bonusPercent) >= 0
         ? Number(input.bonusPercent)

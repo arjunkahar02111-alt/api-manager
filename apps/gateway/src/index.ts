@@ -10,8 +10,8 @@ import { config } from './config/index.js';
 import { KeyValidator } from './authentication/keyValidator.js';
 import { RouteResolver } from './routing/routeResolver.js';
 import { QuotaEngine } from './quota/quotaEngine.js';
-import { ProxyEngine } from './proxy/proxyEngine.js';
-import { isIpAllowed, AppError, buildGatewayErrorResponse, formatExpiryDate } from '@arjun/shared';
+import { ProxyEngine, type BillingSettlementResult } from './proxy/proxyEngine.js';
+import { isIpAllowed, AppError, buildGatewayErrorResponse, formatExpiryDate, type BillingEligibilityResult } from '@arjun/shared';
 import { AntiSharingGuard, getClientIp } from './security/antiSharingGuard.js';
 import { GeoFencingGuard, AbuseScorer } from './security/geoFencing.js';
 import { AnnouncementManager } from './announcements/announcementManager.js';
@@ -155,6 +155,8 @@ app.all('/v1*', async (req, res) => {
   let requestBytes = 0;
   let responseBytes = 0;
   let upstreamStatus: number | undefined = undefined;
+  let creditCharged = false;
+  let creditSkipReason: string | undefined = undefined;
 
   try {
     const clientIp = getClientIp(req);
@@ -356,6 +358,42 @@ app.all('/v1*', async (req, res) => {
       (customer.billingMode === 'wallet' ||
         (customer.billingMode === 'hybrid' && (callPrice > 0 || (customer.credits ?? 0) > 0)));
 
+    const preCheckCredits =
+      callPrice > 0
+        ? Math.floor((customer.walletBalance ?? 0) / callPrice)
+        : Math.max(0, Number(customer.credits ?? Math.floor(customer.walletBalance ?? 0)));
+
+    // Fast-path Refresh & Duplicate Search Shield before touching quota/credits
+    if (!customer.isSandbox) {
+      const shieldReqLeft = isCreditTracked
+        ? preCheckCredits
+        : await quotaEngine.getRemainingDaily(customer.customerId, customer.dailyRequestLimit);
+      const shieldServed = await ProxyEngine.tryServeRefreshShield(
+        req,
+        res,
+        route,
+        {
+          customerId: customer.customerId,
+          developerTag: customer.developerTag || 'arjunkahar',
+          reqLeft: shieldReqLeft,
+          reqTotal: isCreditTracked ? Math.max(preCheckCredits, 1) : customer.dailyRequestLimit || 5000,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+        },
+        redis,
+        start
+      );
+      if (shieldServed) {
+        statusCode = shieldServed.statusCode;
+        requestBytes = shieldServed.requestBytes;
+        responseBytes = shieldServed.responseBytes;
+        upstreamStatus = shieldServed.upstreamStatus;
+        creditCharged = false;
+        creditSkipReason = shieldServed.creditSkipReason;
+        return;
+      }
+    }
+
     const quotaResult = isWalletMode
       ? {
           allowed: true,
@@ -376,11 +414,15 @@ app.all('/v1*', async (req, res) => {
           bandwidthLimitBytes: customer.maxBandwidthBytes,
         });
 
+    let quotaReserved = !isWalletMode && !customer.isSandbox;
+
     if (!quotaResult.allowed) {
       statusCode = 429;
       errorCode = quotaResult.code || 'QUOTA_EXCEEDED';
       res.setHeader('X-RateLimit-Limit', customer.dailyRequestLimit.toString());
       res.setHeader('X-RateLimit-Remaining', '0');
+      res.setHeader('X-Credit-Charged', 'false');
+      res.setHeader('X-Credit-Skip-Reason', errorCode);
       if (customer.expiresAt) {
         res.setHeader('X-Expiry-Date', formatExpiryDate(customer.expiresAt));
       }
@@ -406,9 +448,16 @@ app.all('/v1*', async (req, res) => {
         : Math.max(0, Number(customer.credits ?? Math.floor(customer.walletBalance ?? 0)));
 
     if (isCreditTracked && availableCredits < 1) {
-      if (!isWalletMode) await quotaEngine.releaseConcurrency(customer.customerId).catch(() => {});
+      if (quotaReserved) {
+        await quotaEngine.releaseConcurrency(customer.customerId).catch(() => {});
+        await quotaEngine.refundReservation({ customerId: customer.customerId, apiId: route.id }).catch(() => {});
+        quotaReserved = false;
+      }
       statusCode = 402;
       errorCode = 'INSUFFICIENT_WALLET_BALANCE';
+      creditSkipReason = 'INSUFFICIENT_WALLET_BALANCE';
+      res.setHeader('X-Credit-Charged', 'false');
+      res.setHeader('X-Credit-Skip-Reason', creditSkipReason);
       const payUrl = process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar';
       const checkoutUrl = 'https://api.karviontechnologies.in/pay';
       const botUrl = 'https://t.me/Apimanagerarjunbot?start=topup';
@@ -433,7 +482,7 @@ app.all('/v1*', async (req, res) => {
       }));
     }
 
-    const effectiveReqLeft = isCreditTracked
+    const postChargeReqLeft = isCreditTracked
       ? Math.max(0, availableCredits - 1)
       : quotaResult.remainingDaily !== undefined
         ? quotaResult.remainingDaily
@@ -443,41 +492,63 @@ app.all('/v1*', async (req, res) => {
       ? Math.max(availableCredits, 1)
       : quotaResult.dailyLimit || customer.dailyRequestLimit || 5000;
 
-    res.setHeader('X-RateLimit-Limit', String(effectiveReqTotal));
-    res.setHeader('X-RateLimit-Remaining', String(effectiveReqLeft));
-    if (isCreditTracked) {
-      res.setHeader('X-Credits-Remaining', String(effectiveReqLeft));
-    }
+    const unchangedReqLeft = isCreditTracked
+      ? availableCredits
+      : customer.dailyRequestLimit > 0
+        ? Math.min(customer.dailyRequestLimit, postChargeReqLeft + 1)
+        : postChargeReqLeft;
 
-    let proxyResult;
-    try {
+    let settled = false;
+    let lastSettlement: BillingSettlementResult = {
+      charged: false,
+      reason: 'PENDING',
+      reqLeft: unchangedReqLeft,
+      reqTotal: effectiveReqTotal,
+      walletBalance: customer.walletBalance ?? 0,
+    };
+
+    const onSettleBilling = async (
+      eligibility: BillingEligibilityResult,
+      isRefreshProtected: boolean
+    ): Promise<BillingSettlementResult> => {
+      if (settled) return lastSettlement;
+      settled = true;
+
       if (customer.isSandbox) {
-        proxyResult = ProxyEngine.serveSandboxResponse(res, route, {
-          developerTag: customer.developerTag || 'arjunkahar',
-          reqLeft: effectiveReqLeft,
+        creditCharged = false;
+        creditSkipReason = 'SANDBOX_MODE';
+        lastSettlement = {
+          charged: false,
+          reason: 'SANDBOX_MODE',
+          reqLeft: postChargeReqLeft,
           reqTotal: effectiveReqTotal,
-          expiresAt: customer.expiresAt,
-          announcement: matchedAnnouncement || undefined,
-        }, start);
-      } else {
-        proxyResult = await ProxyEngine.forwardRequest(req, res, route, {
-          developerTag: customer.developerTag || 'arjunkahar',
-          reqLeft: effectiveReqLeft,
-          reqTotal: effectiveReqTotal,
-          expiresAt: customer.expiresAt,
-          announcement: matchedAnnouncement || undefined,
-        }, subPath, redis);
+        };
+        return lastSettlement;
       }
-      statusCode = proxyResult.statusCode;
-      requestBytes = proxyResult.requestBytes;
-      responseBytes = proxyResult.responseBytes;
-      upstreamStatus = proxyResult.upstreamStatus;
 
-      // Unified Credit & Wallet deduction on successful upstream responses (1 API hit = 1 credit/token)
-      if (isCreditTracked && statusCode >= 200 && statusCode < 400) {
+      // Refund / do not deduct credits if request failed, returned empty/invalid output, or hit Refresh Protection
+      if (!eligibility.billable || isRefreshProtected) {
+        creditCharged = false;
+        creditSkipReason = eligibility.reason;
+        if (quotaReserved) {
+          await quotaEngine.refundReservation({ customerId: customer.customerId, apiId: route.id }).catch(() => {});
+          quotaReserved = false;
+        }
+        lastSettlement = {
+          charged: false,
+          reason: eligibility.reason,
+          reqLeft: unchangedReqLeft,
+          reqTotal: effectiveReqTotal,
+          walletBalance: customer.walletBalance ?? 0,
+        };
+        return lastSettlement;
+      }
+
+      // Billable desired output received: deduct credit / wallet atomically BEFORE sending headers & body
+      if (isCreditTracked) {
         const db = mongoose.connection.db;
+        const hitCost = callPrice > 0 ? callPrice : 1;
         if (db) {
-          const hitCost = callPrice > 0 ? callPrice : 1;
           const filter =
             callPrice > 0
               ? { _id: new mongoose.Types.ObjectId(customer.customerId), walletBalance: { $gte: callPrice } }
@@ -490,9 +561,6 @@ app.all('/v1*', async (req, res) => {
           if (updated) {
             const newBal = Math.max(0, Number(updated.walletBalance ?? 0));
             const newCredits = Math.max(0, Number(updated.credits ?? Math.floor(newBal / hitCost)));
-            res.setHeader('X-Wallet-Balance', String(newBal));
-            res.setHeader('X-Credits-Remaining', String(newCredits));
-            res.setHeader('X-Cost-Per-Hit', String(hitCost));
             await db.collection('wallet_transactions').insertOne({
               customerId: customer.customerId,
               type: 'debit',
@@ -509,10 +577,70 @@ app.all('/v1*', async (req, res) => {
               updatedAt: new Date(),
             });
             await redis.del(`auth:key:${customer.keyHash}`).catch(() => {});
+            creditCharged = true;
+            creditSkipReason = undefined;
+            lastSettlement = {
+              charged: true,
+              reason: eligibility.reason,
+              reqLeft: newCredits,
+              reqTotal: effectiveReqTotal,
+              walletBalance: newBal,
+              costPerHit: hitCost,
+            };
+            return lastSettlement;
           }
         }
       }
+
+      creditCharged = true;
+      creditSkipReason = undefined;
+      lastSettlement = {
+        charged: true,
+        reason: eligibility.reason,
+        reqLeft: postChargeReqLeft,
+        reqTotal: effectiveReqTotal,
+        walletBalance: customer.walletBalance ?? 0,
+      };
+      return lastSettlement;
+    };
+
+    let proxyResult;
+    try {
+      if (customer.isSandbox) {
+        proxyResult = ProxyEngine.serveSandboxResponse(res, route, {
+          customerId: customer.customerId,
+          developerTag: customer.developerTag || 'arjunkahar',
+          reqLeft: postChargeReqLeft,
+          reqTotal: effectiveReqTotal,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+        }, start);
+      } else {
+        proxyResult = await ProxyEngine.forwardRequest(req, res, route, {
+          customerId: customer.customerId,
+          developerTag: customer.developerTag || 'arjunkahar',
+          reqLeft: postChargeReqLeft,
+          reqTotal: effectiveReqTotal,
+          expiresAt: customer.expiresAt,
+          announcement: matchedAnnouncement || undefined,
+          onSettleBilling,
+        }, subPath, redis);
+      }
+      statusCode = proxyResult.statusCode;
+      requestBytes = proxyResult.requestBytes;
+      responseBytes = proxyResult.responseBytes;
+      upstreamStatus = proxyResult.upstreamStatus;
+      if (proxyResult.creditCharged !== undefined) {
+        creditCharged = proxyResult.creditCharged;
+      }
+      if (proxyResult.creditSkipReason !== undefined) {
+        creditSkipReason = proxyResult.creditSkipReason;
+      }
     } finally {
+      if (quotaReserved && !settled) {
+        await quotaEngine.refundReservation({ customerId: customer.customerId, apiId: route.id }).catch(() => {});
+        quotaReserved = false;
+      }
       if (!isWalletMode) {
         await quotaEngine.releaseConcurrency(customer.customerId);
       }
@@ -592,6 +720,8 @@ app.all('/v1*', async (req, res) => {
         responseBytes,
         timestamp: new Date().toISOString(),
         errorCode,
+        creditCharged,
+        creditSkipReason,
         userAgent: req.headers['user-agent'],
       });
       redis.lpush('queue:request_logs', logEntry).catch(() => {});

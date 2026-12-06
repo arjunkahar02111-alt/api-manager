@@ -516,10 +516,12 @@ export const UpdateDeveloperProfileSchema = z.object({
 });
 
 export const WalletAdjustmentSchema = z.object({
-  amount: z.number().positive().max(10000000),
+  amount: z.number().min(0).max(10000000),
   type: z.enum(['credit', 'debit', 'refund']),
   description: z.string().min(2).max(200),
   referenceId: z.string().max(100).optional(),
+  clearAllCredits: z.boolean().optional(),
+  creditUnits: z.number().min(0).optional(),
 });
 
 export const CreatePaymentOrderSchema = z.object({

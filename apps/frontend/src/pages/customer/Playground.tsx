@@ -86,6 +86,8 @@ export const CustomerPlayground: React.FC = () => {
         latencyMs,
         headers: headerObj,
         data: bodyData,
+        creditCharged: headerObj['x-credit-charged'] !== 'false',
+        creditSkipReason: headerObj['x-credit-skip-reason'],
       });
     } catch (err: any) {
       setResponseResult({
@@ -93,6 +95,8 @@ export const CustomerPlayground: React.FC = () => {
         statusText: 'Client Network Error',
         latencyMs: Date.now() - start,
         error: err.message,
+        creditCharged: false,
+        creditSkipReason: 'CLIENT_NETWORK_ERROR',
       });
     } finally {
       setLoading(false);
@@ -386,7 +390,7 @@ export const CustomerPlayground: React.FC = () => {
                 <div className="space-y-4">
                   {/* Status & Latency Bar */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#2A1A4A] text-xs font-mono">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span
                         className={`font-bold px-2 py-0.5 border ${
                           responseResult.status >= 200 && responseResult.status < 300
@@ -395,6 +399,17 @@ export const CustomerPlayground: React.FC = () => {
                         }`}
                       >
                         HTTP {responseResult.status} {responseResult.statusText}
+                      </span>
+                      <span
+                        className={`font-bold px-2 py-0.5 border ${
+                          responseResult.creditCharged
+                            ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                            : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                        }`}
+                      >
+                        {responseResult.creditCharged
+                          ? 'Credit Charged (-1)'
+                          : `No Credit Cut (${responseResult.creditSkipReason || 'Protected'})`}
                       </span>
                     </div>
                     <div className="flex items-center gap-4 text-[#A39BAD]">

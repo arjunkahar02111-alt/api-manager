@@ -436,6 +436,8 @@ export interface IRequestLog {
   responseBytes: number;
   timestamp: Date;
   errorCode?: string;
+  creditCharged?: boolean;
+  creditSkipReason?: string;
   userAgent?: string;
 }
 

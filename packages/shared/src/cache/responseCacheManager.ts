@@ -43,6 +43,120 @@ export class ResponseCacheManager {
     return `cache:api:${routeSlug}:${method.toUpperCase()}:${cleanPath}:${qHash}:${bHash}`;
   }
 
+  static buildRefreshShieldKey(
+    customerId: string,
+    routeSlug: string,
+    method: string,
+    path: string,
+    queryParams: any,
+    body: any,
+    idempotencyKey?: string
+  ): string {
+    if (idempotencyKey && idempotencyKey.trim()) {
+      const iHash = this.hashPayload(idempotencyKey.trim());
+      return `refresh_shield:${customerId}:${routeSlug}:idem:${iHash}`;
+    }
+    const qHash = this.hashPayload(queryParams);
+    const bHash = this.hashPayload(body);
+    const cleanPath = path.replace(/\/+/g, '/').toLowerCase();
+    return `refresh_shield:${customerId}:${routeSlug}:${method.toUpperCase()}:${cleanPath}:${qHash}:${bHash}`;
+  }
+
+  static async getRefreshShield(
+    redis: Redis | null | undefined,
+    customerId: string,
+    routeSlug: string,
+    method: string,
+    path: string,
+    queryParams: any,
+    body: any,
+    idempotencyKey?: string
+  ): Promise<{ body: Buffer | string; contentType: string; statusCode: number; headers: Record<string, string>; ttlRemaining: number } | null> {
+    const key = this.buildRefreshShieldKey(customerId, routeSlug, method, path, queryParams, body, idempotencyKey);
+    try {
+      if (redis) {
+        const raw = await redis.get(key);
+        if (raw) {
+          const ttl = await redis.ttl(key);
+          const parsed = JSON.parse(raw);
+          this.hits++;
+          const bodyPayload = parsed.isBuffer ? Buffer.from(parsed.body, 'base64') : parsed.body;
+          return {
+            body: bodyPayload,
+            contentType: parsed.contentType || 'application/json',
+            statusCode: parsed.statusCode || 200,
+            headers: parsed.headers || {},
+            ttlRemaining: ttl > 0 ? ttl : 60,
+          };
+        }
+      }
+
+      const entry = this.memoryStore.get(key);
+      if (entry) {
+        if (Date.now() < entry.expiresAt) {
+          this.hits++;
+          const ttlRemaining = Math.max(1, Math.round((entry.expiresAt - Date.now()) / 1000));
+          const bodyPayload = entry.isBuffer ? Buffer.from(entry.body, 'base64') : entry.body;
+          return {
+            body: bodyPayload,
+            contentType: entry.contentType,
+            statusCode: entry.statusCode,
+            headers: entry.headers,
+            ttlRemaining,
+          };
+        }
+        this.memoryStore.delete(key);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  static async setRefreshShield(
+    redis: Redis | null | undefined,
+    customerId: string,
+    routeSlug: string,
+    method: string,
+    path: string,
+    queryParams: any,
+    body: any,
+    responseBody: Buffer | string,
+    responseHeaders: Record<string, any>,
+    statusCode = 200,
+    ttlSeconds = 300,
+    idempotencyKey?: string
+  ): Promise<void> {
+    if (ttlSeconds <= 0 || statusCode < 200 || statusCode >= 300) return;
+    const key = this.buildRefreshShieldKey(customerId, routeSlug, method, path, queryParams, body, idempotencyKey);
+    const isBuffer = Buffer.isBuffer(responseBody);
+    const bodyStr = isBuffer ? (responseBody as Buffer).toString('base64') : String(responseBody);
+    const contentType = String(responseHeaders['content-type'] || responseHeaders['Content-Type'] || 'application/json');
+    const cacheRecord = {
+      body: bodyStr,
+      isBuffer,
+      contentType,
+      statusCode,
+      headers: { 'content-type': contentType },
+    };
+
+    try {
+      if (redis) {
+        await redis.set(key, JSON.stringify(cacheRecord), 'EX', ttlSeconds);
+      }
+      this.memoryStore.set(key, {
+        body: bodyStr,
+        isBuffer,
+        contentType,
+        statusCode,
+        headers: cacheRecord.headers,
+        expiresAt: Date.now() + ttlSeconds * 1000,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   static async get(
     redis: Redis | null | undefined,
     routeSlug: string,

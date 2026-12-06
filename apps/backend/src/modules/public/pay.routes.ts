@@ -44,7 +44,7 @@ router.get('/config', async (_req, res, next) => {
 
 router.post('/orders', async (req, res, next) => {
   try {
-    const { apiKey, username, amount, apiId, purpose } = req.body || {};
+    const { apiKey, username, amount, apiId, purpose, separateKey } = req.body || {};
     const tokenFormula = await SettingsService.getTokenFormula();
     const parsedAmount = Number(amount);
     if (!Number.isFinite(parsedAmount) || parsedAmount < tokenFormula.minPaymentInr || parsedAmount > 500000) {
@@ -68,7 +68,12 @@ router.post('/orders', async (req, res, next) => {
       }
       customerId = customer._id.toString();
       customerUsername = customer.username;
-      resolvedPurpose = purpose === 'plan_renewal' ? 'plan_renewal' : 'wallet_topup';
+      resolvedPurpose =
+        purpose === 'plan_renewal'
+          ? 'plan_renewal'
+          : separateKey === true || purpose === 'new_key_provision'
+            ? 'new_key_provision'
+            : 'wallet_topup';
     }
 
     let selectedApi: any = null;
@@ -87,6 +92,7 @@ router.post('/orders', async (req, res, next) => {
         extendDays: 30,
         metadata: {
           source: 'public_checkout',
+          ...(separateKey === true ? { separateKey: true } : {}),
           ...(selectedApi ? { apiId: selectedApi._id.toString(), apiSlug: selectedApi.slug } : {}),
           ...(costPerHit ? { costPerHit } : {}),
         },

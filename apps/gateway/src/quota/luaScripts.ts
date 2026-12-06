@@ -117,3 +117,13 @@ if current > 0 then
 end
 return 1
 `;
+
+export const REFUND_QUOTA_LUA = `
+for i = 1, #KEYS do
+    local current = tonumber(redis.call('get', KEYS[i]) or '0')
+    if current > 0 then
+        redis.call('decr', KEYS[i])
+    end
+end
+return 1
+`;

@@ -4,7 +4,16 @@ import zlib from 'node:zlib';
 import { decompress as decompressZstd } from 'fzstd';
 import { RouteConfig } from '../routing/routeResolver.js';
 import { validateUpstreamUrl } from '../security/ssrfGuard.js';
-import { UpstreamError, decryptSecret, ResponseSanitizer, extractUpstreamQuota, buildGatewayErrorResponse, formatExpiryDate } from '@arjun/shared';
+import {
+  UpstreamError,
+  decryptSecret,
+  ResponseSanitizer,
+  extractUpstreamQuota,
+  buildGatewayErrorResponse,
+  formatExpiryDate,
+  evaluateBillingEligibility,
+  type BillingEligibilityResult,
+} from '@arjun/shared';
 import { ResponseCacheManager } from '../cache/responseCacheManager.js';
 import { UpstreamResilience } from './upstreamResilience.js';
 import type { Redis } from 'ioredis';
@@ -174,12 +183,26 @@ function decompressBuffer(buffer: Buffer, encodingHeader?: string | string[]): B
   return buffer;
 }
 
+export interface BillingSettlementResult {
+  charged: boolean;
+  reason: string;
+  reqLeft?: number;
+  reqTotal?: number;
+  walletBalance?: number;
+  costPerHit?: number;
+}
+
 export interface ClientResponseMetadata {
+  customerId?: string;
   developerTag?: string;
   reqLeft?: number;
   reqTotal?: number;
   expiresAt?: Date | string | null;
   announcement?: any;
+  onSettleBilling?: (
+    eligibility: BillingEligibilityResult,
+    isRefreshProtected: boolean
+  ) => Promise<BillingSettlementResult>;
 }
 
 export interface ProxyResult {
@@ -188,9 +211,148 @@ export interface ProxyResult {
   requestBytes: number;
   responseBytes: number;
   upstreamStatus: number;
+  creditCharged?: boolean;
+  creditSkipReason?: string;
 }
 
 export class ProxyEngine {
+  private static extractNonAuthQuery(req: Request): Record<string, string> {
+    const nonAuthQuery: Record<string, string> = {};
+    if (req.query && typeof req.query === 'object') {
+      for (const [k, v] of Object.entries(req.query)) {
+        const lk = k.toLowerCase();
+        const strVal = typeof v === 'string' ? v : Array.isArray(v) ? String(v[0] ?? '') : '';
+        if (
+          lk === 'api_key' ||
+          lk === 'apikey' ||
+          ((lk === 'key' || lk === 'k' || lk === 'token') && strVal.startsWith('arjun_'))
+        ) {
+          continue;
+        }
+        nonAuthQuery[k] = strVal;
+      }
+    }
+    return nonAuthQuery;
+  }
+
+  private static applySettlementHeaders(res: Response, settlement?: BillingSettlementResult): void {
+    if (!settlement) return;
+    res.setHeader('X-Credit-Charged', settlement.charged ? 'true' : 'false');
+    if (!settlement.charged && settlement.reason) {
+      res.setHeader('X-Credit-Skip-Reason', settlement.reason);
+    }
+    if (settlement.reqLeft !== undefined) {
+      res.setHeader('X-RateLimit-Remaining', String(settlement.reqLeft));
+      res.setHeader('X-Credits-Remaining', String(settlement.reqLeft));
+    }
+    if (settlement.reqTotal !== undefined) {
+      res.setHeader('X-RateLimit-Limit', String(settlement.reqTotal));
+    }
+    if (settlement.walletBalance !== undefined) {
+      res.setHeader('X-Wallet-Balance', String(settlement.walletBalance));
+    }
+    if (settlement.costPerHit !== undefined && settlement.charged) {
+      res.setHeader('X-Cost-Per-Hit', String(settlement.costPerHit));
+    }
+  }
+
+  /**
+   * Checks per-customer Refresh & Duplicate Search Shield before consuming quota/credits.
+   * Ensures page reloads / F5 / accidental repeat searches return the previous desired output
+   * without failing when balance/quota hits 0 and without deducting extra credits.
+   */
+  static async tryServeRefreshShield(
+    req: Request,
+    res: Response,
+    route: RouteConfig,
+    clientMeta?: ClientResponseMetadata,
+    redis?: Redis,
+    startMs = Date.now()
+  ): Promise<ProxyResult | null> {
+    const methodUpper = (req.method || 'GET').toUpperCase();
+    const forceFresh =
+      String(req.headers['x-force-fresh'] || '').toLowerCase() === 'true' ||
+      String(req.headers['x-bypass-dedup'] || '').toLowerCase() === 'true';
+    const refreshTtlSeconds = Math.max(0, Number(process.env.REFRESH_PROTECTION_TTL_SECONDS || 300));
+    if (
+      refreshTtlSeconds <= 0 ||
+      !clientMeta?.customerId ||
+      !['GET', 'HEAD', 'POST'].includes(methodUpper) ||
+      forceFresh
+    ) {
+      return null;
+    }
+
+    const nonAuthQuery = this.extractNonAuthQuery(req);
+    const idempotencyKeyRaw = req.headers['x-idempotency-key'] || req.headers['idempotency-key'];
+    const idempotencyKey = typeof idempotencyKeyRaw === 'string' ? idempotencyKeyRaw : undefined;
+
+    const shieldHit = await ResponseCacheManager.getRefreshShield(
+      redis,
+      clientMeta.customerId,
+      route.slug,
+      methodUpper,
+      req.path,
+      nonAuthQuery,
+      req.body,
+      idempotencyKey
+    );
+
+    if (!shieldHit) return null;
+
+    const duration = Date.now() - startMs;
+    const settlement = clientMeta.onSettleBilling
+      ? await clientMeta.onSettleBilling({ billable: false, reason: 'REFRESH_OR_DUPLICATE_PROTECTION' }, true)
+      : {
+          charged: false,
+          reason: 'REFRESH_OR_DUPLICATE_PROTECTION',
+          reqLeft: clientMeta.reqLeft,
+          reqTotal: clientMeta.reqTotal,
+        };
+
+    const effectiveMeta: ClientResponseMetadata = {
+      ...clientMeta,
+      reqLeft: settlement.reqLeft ?? clientMeta.reqLeft,
+      reqTotal: settlement.reqTotal ?? clientMeta.reqTotal,
+    };
+
+    res.setHeader('X-Cache', 'HIT');
+    res.setHeader('X-Refresh-Protected', 'true');
+    res.setHeader('X-Cache-TTL', String(shieldHit.ttlRemaining));
+    res.setHeader('X-Developer', effectiveMeta.developerTag || 'arjunkahar');
+    if (effectiveMeta.expiresAt) res.setHeader('X-Expiry-Date', formatExpiryDate(effectiveMeta.expiresAt));
+    res.setHeader('X-Response-Time', `${duration}ms`);
+    this.applySettlementHeaders(res, settlement);
+
+    for (const [k, v] of Object.entries(shieldHit.headers)) {
+      if (!res.getHeader(k)) res.setHeader(k, v);
+    }
+
+    let cacheBody = shieldHit.body;
+    try {
+      const rawStr = Buffer.isBuffer(cacheBody) ? cacheBody.toString('utf-8') : String(cacheBody);
+      if (rawStr.trim().startsWith('{') || rawStr.trim().startsWith('[')) {
+        const parsed = JSON.parse(rawStr);
+        let rebranded = ResponseSanitizer.cleanAndRebrand(parsed, effectiveMeta, duration, true);
+        if (route.responseTransform?.enabled) {
+          rebranded = ResponseSanitizer.applyTransform(rebranded, route.responseTransform);
+        }
+        cacheBody = JSON.stringify(rebranded, null, 2);
+      }
+    } catch {}
+
+    res.status(shieldHit.statusCode).send(cacheBody);
+    return {
+      statusCode: shieldHit.statusCode,
+      durationMs: duration,
+      requestBytes: 0,
+      responseBytes: Buffer.isBuffer(cacheBody) ? cacheBody.length : Buffer.byteLength(String(cacheBody)),
+      upstreamStatus: shieldHit.statusCode,
+      creditCharged: false,
+      creditSkipReason: 'REFRESH_OR_DUPLICATE_PROTECTION',
+    };
+  }
+
   /**
    * Proxies validated customer request to administrator-configured upstream service.
    * Supports ALL HTTP methods, ALL request body formats (JSON, Form URL-encoded, Multipart, Text, XML, Binary),
@@ -206,14 +368,36 @@ export class ProxyEngine {
     redis?: Redis
   ): Promise<ProxyResult> {
     const start = Date.now();
+    const methodUpper = (req.method || 'GET').toUpperCase();
+    const forceFresh =
+      String(req.headers['x-force-fresh'] || '').toLowerCase() === 'true' ||
+      String(req.headers['x-bypass-dedup'] || '').toLowerCase() === 'true';
+    const idempotencyKeyRaw = req.headers['x-idempotency-key'] || req.headers['idempotency-key'];
+    const idempotencyKey = typeof idempotencyKeyRaw === 'string' ? idempotencyKeyRaw : undefined;
+    const nonAuthQuery = this.extractNonAuthQuery(req);
+    const applySettlementHeaders = (settlement?: BillingSettlementResult) =>
+      this.applySettlementHeaders(res, settlement);
 
-    // 0. Cache Check for eligible requests (GET by default)
+    const refreshTtlSeconds = Math.max(0, Number(process.env.REFRESH_PROTECTION_TTL_SECONDS || 300));
+    const isRefreshShieldEligible =
+      refreshTtlSeconds > 0 &&
+      Boolean(clientMeta?.customerId) &&
+      ['GET', 'HEAD', 'POST'].includes(methodUpper) &&
+      !forceFresh;
+
+    const shieldResult = await this.tryServeRefreshShield(req, res, route, clientMeta, redis, start);
+    if (shieldResult) {
+      return shieldResult;
+    }
+
+    // 0. Shared Route Cache Check for eligible requests (GET by default)
     const cacheConfig = route.cachePolicy;
     const isCachingEligible =
       cacheConfig?.enabled &&
-      (cacheConfig.cacheMethods || ['GET']).includes(req.method.toUpperCase());
+      (cacheConfig.cacheMethods || ['GET']).includes(methodUpper);
 
     const clientBypassCache =
+      forceFresh ||
       req.headers['cache-control']?.includes('no-cache') ||
       req.headers['x-cache-bypass'] === 'true';
 
@@ -223,19 +407,31 @@ export class ProxyEngine {
         route.slug,
         req.method,
         req.path,
-        req.query,
+        nonAuthQuery,
         req.body
       );
 
       if (cached) {
         const duration = Date.now() - start;
+        const eligibility = evaluateBillingEligibility(cached.statusCode, cached.body, cached.contentType);
+        const settlement = clientMeta?.onSettleBilling
+          ? await clientMeta.onSettleBilling(eligibility, false)
+          : { charged: eligibility.billable, reason: eligibility.reason, reqLeft: clientMeta?.reqLeft, reqTotal: clientMeta?.reqTotal };
+
+        const effectiveMeta: ClientResponseMetadata = {
+          ...clientMeta,
+          reqLeft: settlement.reqLeft ?? clientMeta?.reqLeft,
+          reqTotal: settlement.reqTotal ?? clientMeta?.reqTotal,
+        };
+
         res.setHeader('X-Cache', 'HIT');
         res.setHeader('X-Cache-TTL', String(cached.ttlRemaining));
-        res.setHeader('X-Developer', clientMeta?.developerTag || 'arjunkahar');
-        if (clientMeta?.reqLeft !== undefined) res.setHeader('X-RateLimit-Remaining', String(clientMeta.reqLeft));
-        if (clientMeta?.reqTotal !== undefined) res.setHeader('X-RateLimit-Limit', String(clientMeta.reqTotal));
-        if (clientMeta?.expiresAt) res.setHeader('X-Expiry-Date', formatExpiryDate(clientMeta.expiresAt));
+        res.setHeader('X-Developer', effectiveMeta?.developerTag || 'arjunkahar');
+        if (effectiveMeta?.reqLeft !== undefined) res.setHeader('X-RateLimit-Remaining', String(effectiveMeta.reqLeft));
+        if (effectiveMeta?.reqTotal !== undefined) res.setHeader('X-RateLimit-Limit', String(effectiveMeta.reqTotal));
+        if (effectiveMeta?.expiresAt) res.setHeader('X-Expiry-Date', formatExpiryDate(effectiveMeta.expiresAt));
         res.setHeader('X-Response-Time', `${duration}ms`);
+        applySettlementHeaders(settlement);
 
         for (const [k, v] of Object.entries(cached.headers)) {
           if (!res.getHeader(k)) res.setHeader(k, v);
@@ -247,13 +443,30 @@ export class ProxyEngine {
           const rawStr = Buffer.isBuffer(cacheBody) ? cacheBody.toString('utf-8') : String(cacheBody);
           if (rawStr.trim().startsWith('{') || rawStr.trim().startsWith('[')) {
             const parsed = JSON.parse(rawStr);
-            let rebranded = ResponseSanitizer.cleanAndRebrand(parsed, clientMeta, duration, true);
+            let rebranded = ResponseSanitizer.cleanAndRebrand(parsed, effectiveMeta, duration, true);
             if (route.responseTransform?.enabled) {
               rebranded = ResponseSanitizer.applyTransform(rebranded, route.responseTransform);
             }
             cacheBody = JSON.stringify(rebranded, null, 2);
           }
         } catch {}
+
+        if (isRefreshShieldEligible && eligibility.billable && clientMeta?.customerId) {
+          await ResponseCacheManager.setRefreshShield(
+            redis,
+            clientMeta.customerId,
+            route.slug,
+            methodUpper,
+            req.path,
+            nonAuthQuery,
+            req.body,
+            cached.body,
+            cached.headers,
+            cached.statusCode,
+            refreshTtlSeconds,
+            idempotencyKey
+          );
+        }
 
         res.status(cached.statusCode).send(cacheBody);
         return {
@@ -262,6 +475,8 @@ export class ProxyEngine {
           requestBytes: 0,
           responseBytes: Buffer.isBuffer(cacheBody) ? cacheBody.length : Buffer.byteLength(String(cacheBody)),
           upstreamStatus: cached.statusCode,
+          creditCharged: settlement.charged,
+          creditSkipReason: settlement.charged ? undefined : settlement.reason,
         };
       }
     }
@@ -634,12 +849,16 @@ export class ProxyEngine {
           const isSearchParam = SEARCH_SYNONYMS.includes(mapping.clientName.toLowerCase());
           if (isSearchParam && !clientSearchVal) {
             const durationMs = Date.now() - start;
+            const settlement = clientMeta?.onSettleBilling
+              ? await clientMeta.onSettleBilling({ billable: false, reason: 'MISSING_REQUIRED_PARAMETER' }, false)
+              : undefined;
+            applySettlementHeaders(settlement);
             res.status(400).json(buildGatewayErrorResponse({
               code: 'MISSING_REQUIRED_PARAMETER',
               message: `Required parameter '${mapping.clientName}' is missing from request.`,
               developerTag: clientMeta?.developerTag,
-              reqLeft: clientMeta?.reqLeft,
-              reqTotal: clientMeta?.reqTotal,
+              reqLeft: settlement?.reqLeft ?? clientMeta?.reqLeft,
+              reqTotal: settlement?.reqTotal ?? clientMeta?.reqTotal,
               expiresAt: clientMeta?.expiresAt,
               announcement: clientMeta?.announcement,
               durationMs,
@@ -650,6 +869,8 @@ export class ProxyEngine {
               requestBytes: 0,
               responseBytes: 0,
               upstreamStatus: 400,
+              creditCharged: false,
+              creditSkipReason: 'MISSING_REQUIRED_PARAMETER',
             };
           }
         }
@@ -668,6 +889,52 @@ export class ProxyEngine {
         } else if (mapping.providerIn === 'body' && isJsonRequestBody) {
           parsedJsonBody[mapping.providerName] = clientValue;
         }
+      }
+    }
+
+    // Reject explicitly blank search parameters (e.g. ?term= or { "term": "" }) before calling upstream
+    if (!clientSearchVal) {
+      let blankSearchKey: string | undefined;
+      for (const syn of SEARCH_SYNONYMS) {
+        if (incomingClientParams.has(syn) && (incomingClientParams.get(syn) || '').trim() === '') {
+          blankSearchKey = syn;
+          break;
+        }
+        if (
+          isJsonRequestBody &&
+          parsedJsonBody &&
+          typeof parsedJsonBody[syn] === 'string' &&
+          parsedJsonBody[syn].trim() === ''
+        ) {
+          blankSearchKey = syn;
+          break;
+        }
+      }
+      if (blankSearchKey) {
+        const durationMs = Date.now() - start;
+        const settlement = clientMeta?.onSettleBilling
+          ? await clientMeta.onSettleBilling({ billable: false, reason: 'EMPTY_SEARCH_INPUT' }, false)
+          : undefined;
+        applySettlementHeaders(settlement);
+        res.status(400).json(buildGatewayErrorResponse({
+          code: 'MISSING_REQUIRED_PARAMETER',
+          message: `Search parameter '${blankSearchKey}' cannot be empty.`,
+          developerTag: clientMeta?.developerTag,
+          reqLeft: settlement?.reqLeft ?? clientMeta?.reqLeft,
+          reqTotal: settlement?.reqTotal ?? clientMeta?.reqTotal,
+          expiresAt: clientMeta?.expiresAt,
+          announcement: clientMeta?.announcement,
+          durationMs,
+        }));
+        return {
+          statusCode: 400,
+          durationMs,
+          requestBytes: 0,
+          responseBytes: 0,
+          upstreamStatus: 400,
+          creditCharged: false,
+          creditSkipReason: 'EMPTY_SEARCH_INPUT',
+        };
       }
     }
 
@@ -1068,15 +1335,15 @@ export class ProxyEngine {
       }
 
       let finalBody: Buffer | string = decompressedBuffer;
+      let parsedRawJson: any = undefined;
+      let cleanUpstreamForShield: Buffer | string = decompressedBuffer;
 
-      // Response Sanitization & White-Label Rebranding Handling:
-      // Recursively strips foreign third-party credits (e.g. ASUR, telegram links, upstream limits)
-      // and injects the personal developer branding and customer metadata.
       if (isJson) {
         try {
           const text = decompressedBuffer.toString('utf-8');
           const json = JSON.parse(text);
           if (json && typeof json === 'object') {
+            parsedRawJson = json;
             // Extract the real upstream API quota so that ONLY Admin can monitor it
             const upstreamQuota = extractUpstreamQuota(json);
             if (upstreamQuota && (upstreamQuota.reqLeft !== undefined || upstreamQuota.reqTotal !== undefined)) {
@@ -1092,37 +1359,80 @@ export class ProxyEngine {
                 ).catch(() => {});
               }
             }
-
-            // Clean foreign credits and real upstream limits, apply visual transform rules, and inject client plan!
-            let cleaned = ResponseSanitizer.cleanAndRebrand(json, clientMeta, duration, false);
-            if (route.responseTransform?.enabled) {
-              cleaned = ResponseSanitizer.applyTransform(cleaned, route.responseTransform);
-            }
-            finalBody = JSON.stringify(cleaned, null, 2);
-            res.setHeader('content-type', 'application/json; charset=utf-8');
           }
         } catch {
           finalBody = decompressedBuffer.toString('utf-8');
         }
       }
 
+      // Evaluate whether upstream returned a genuine, non-empty desired output BEFORE billing
+      const eligibility = evaluateBillingEligibility(
+        statusCode,
+        parsedRawJson !== undefined ? parsedRawJson : decompressedBuffer,
+        upstreamContentType
+      );
+
+      const settlement = clientMeta?.onSettleBilling
+        ? await clientMeta.onSettleBilling(eligibility, false)
+        : { charged: eligibility.billable, reason: eligibility.reason, reqLeft: clientMeta?.reqLeft, reqTotal: clientMeta?.reqTotal };
+
+      const effectiveMeta: ClientResponseMetadata = {
+        ...clientMeta,
+        reqLeft: settlement.reqLeft ?? clientMeta?.reqLeft,
+        reqTotal: settlement.reqTotal ?? clientMeta?.reqTotal,
+      };
+
+      if (effectiveMeta.reqLeft !== undefined) res.setHeader('X-RateLimit-Remaining', String(effectiveMeta.reqLeft));
+      if (effectiveMeta.reqTotal !== undefined) res.setHeader('X-RateLimit-Limit', String(effectiveMeta.reqTotal));
+      applySettlementHeaders(settlement);
+
+      // Response Sanitization & White-Label Rebranding Handling using exact post-settlement metadata
+      if (parsedRawJson !== undefined) {
+        let cleaned = ResponseSanitizer.cleanAndRebrand(parsedRawJson, effectiveMeta, duration, false);
+        if (route.responseTransform?.enabled) {
+          cleaned = ResponseSanitizer.applyTransform(cleaned, route.responseTransform);
+        }
+        finalBody = JSON.stringify(cleaned, null, 2);
+        cleanUpstreamForShield = JSON.stringify(parsedRawJson);
+        res.setHeader('content-type', 'application/json; charset=utf-8');
+      }
+
       responseBytes = Buffer.isBuffer(finalBody) ? finalBody.length : Buffer.byteLength(String(finalBody));
 
-      // Save to response cache if caching is active
-      if (isCachingEligible && statusCode >= 200 && statusCode < 300) {
-        const ttl = cacheConfig?.ttlSeconds || 60;
-        await ResponseCacheManager.set(
-          redis,
-          route.slug,
-          req.method,
-          req.path,
-          req.query,
-          req.body,
-          finalBody,
-          headers,
-          statusCode,
-          ttl
-        );
+      // Save ONLY valid, desired outputs to Refresh Shield and optional shared cache
+      if (eligibility.billable && statusCode >= 200 && statusCode < 300) {
+        if (isRefreshShieldEligible && clientMeta?.customerId) {
+          await ResponseCacheManager.setRefreshShield(
+            redis,
+            clientMeta.customerId,
+            route.slug,
+            methodUpper,
+            req.path,
+            nonAuthQuery,
+            req.body,
+            cleanUpstreamForShield,
+            headers,
+            statusCode,
+            refreshTtlSeconds,
+            idempotencyKey
+          );
+        }
+
+        if (isCachingEligible) {
+          const ttl = cacheConfig?.ttlSeconds || 60;
+          await ResponseCacheManager.set(
+            redis,
+            route.slug,
+            req.method,
+            req.path,
+            nonAuthQuery,
+            req.body,
+            cleanUpstreamForShield,
+            headers,
+            statusCode,
+            ttl
+          );
+        }
       }
 
       // Check max response byte limit
@@ -1138,17 +1448,26 @@ export class ProxyEngine {
         requestBytes,
         responseBytes,
         upstreamStatus,
+        creditCharged: settlement.charged,
+        creditSkipReason: settlement.charged ? undefined : settlement.reason,
       };
     } catch (err: any) {
       console.error('[ProxyEngine] Upstream error occurred:', err);
       const durationMs = Date.now() - start;
-      if (err.name === 'AbortError' || err.name === 'TimeoutError') {
+      const isTimeout = err.name === 'AbortError' || err.name === 'TimeoutError';
+      const skipReason = isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR';
+      const settlement = clientMeta?.onSettleBilling
+        ? await clientMeta.onSettleBilling({ billable: false, reason: skipReason }, false)
+        : undefined;
+      applySettlementHeaders(settlement);
+
+      if (isTimeout) {
         res.status(504).json(buildGatewayErrorResponse({
           code: 'UPSTREAM_TIMEOUT',
           message: `Upstream service timed out after ${route.timeoutMs}ms.`,
           developerTag: clientMeta?.developerTag,
-          reqLeft: clientMeta?.reqLeft,
-          reqTotal: clientMeta?.reqTotal,
+          reqLeft: settlement?.reqLeft ?? clientMeta?.reqLeft,
+          reqTotal: settlement?.reqTotal ?? clientMeta?.reqTotal,
           expiresAt: clientMeta?.expiresAt,
           announcement: clientMeta?.announcement,
           durationMs,
@@ -1159,6 +1478,8 @@ export class ProxyEngine {
           requestBytes,
           responseBytes: 0,
           upstreamStatus: 504,
+          creditCharged: false,
+          creditSkipReason: skipReason,
         };
       }
 
@@ -1167,8 +1488,8 @@ export class ProxyEngine {
         message: 'Failed to communicate with configured upstream destination.',
         details: err.message,
         developerTag: clientMeta?.developerTag,
-        reqLeft: clientMeta?.reqLeft,
-        reqTotal: clientMeta?.reqTotal,
+        reqLeft: settlement?.reqLeft ?? clientMeta?.reqLeft,
+        reqTotal: settlement?.reqTotal ?? clientMeta?.reqTotal,
         expiresAt: clientMeta?.expiresAt,
         announcement: clientMeta?.announcement,
         durationMs,
@@ -1180,6 +1501,8 @@ export class ProxyEngine {
         requestBytes,
         responseBytes: 0,
         upstreamStatus: 502,
+        creditCharged: false,
+        creditSkipReason: skipReason,
       };
     }
   }
@@ -1213,6 +1536,8 @@ export class ProxyEngine {
 
     const bodyStr = JSON.stringify(rebranded, null, 2);
     res.setHeader('X-Sandbox', 'true');
+    res.setHeader('X-Credit-Charged', 'false');
+    res.setHeader('X-Credit-Skip-Reason', 'SANDBOX_MODE');
     res.setHeader('X-Developer', clientMeta?.developerTag || 'arjunkahar');
     if (clientMeta?.reqLeft !== undefined) res.setHeader('X-RateLimit-Remaining', String(clientMeta.reqLeft));
     if (clientMeta?.reqTotal !== undefined) res.setHeader('X-RateLimit-Limit', String(clientMeta.reqTotal));
@@ -1227,6 +1552,8 @@ export class ProxyEngine {
       requestBytes: 0,
       responseBytes: Buffer.byteLength(bodyStr),
       upstreamStatus: 200,
+      creditCharged: false,
+      creditSkipReason: 'SANDBOX_MODE',
     };
   }
 }

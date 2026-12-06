@@ -29,7 +29,7 @@ export async function runReconciliationJob(redis: Redis) {
     for (const log of logBatch) {
       const dateStr = log.timestamp.substring(0, 10);
       const monthStr = log.timestamp.substring(0, 7);
-      const isSuccess = log.statusCode >= 200 && log.statusCode < 400;
+      const isSuccess = log.creditCharged !== false && log.statusCode >= 200 && log.statusCode < 400;
       const totalBytes = (log.requestBytes || 0) + (log.responseBytes || 0);
 
       const customerObjectId = new mongoose.Types.ObjectId(log.customerId);

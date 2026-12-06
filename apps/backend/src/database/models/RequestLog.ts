@@ -18,6 +18,8 @@ const RequestLogSchema = new Schema<RequestLogDocument>(
     responseBytes: { type: Number, default: 0 },
     timestamp: { type: Date, required: true, index: true },
     errorCode: { type: String },
+    creditCharged: { type: Boolean, default: true },
+    creditSkipReason: { type: String },
     userAgent: { type: String },
   },
   { timestamps: false }

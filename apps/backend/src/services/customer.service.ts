@@ -23,6 +23,7 @@ export interface CreateCustomerInput {
   allowedIps?: string[];
   tags?: string[];
   developerTag?: string;
+  telegramChatId?: string;
   price?: number;
   currency?: string;
 }
@@ -45,19 +46,36 @@ export class CustomerService {
       ? data.email.trim().toLowerCase()
       : `${cleanUsername}_${Date.now()}@client.internal`;
 
-    // 1. Automatically purge any legacy soft-deleted client records with this username or email
+    // 1. Automatically purge any legacy soft-deleted client records with this username
     await Customer.deleteMany({
-      $or: [{ username: cleanUsername }, { email }],
+      username: cleanUsername,
       status: 'deleted',
     });
 
-    // 2. Reject only if an active or suspended client currently occupies this username or email
+    // 2. Reject only if an active or suspended client currently occupies this exact username
+    // (Allows the same user/email to hold separate API keys for different APIs)
     const existing = await Customer.findOne({
-      $or: [{ username: cleanUsername }, { email }],
+      username: cleanUsername,
       status: { $ne: 'deleted' },
     });
     if (existing) {
-      throw new ConflictError(`A client with the name '${cleanUsername}' or email '${email}' already exists`);
+      throw new ConflictError(`A client with the name '${cleanUsername}' already exists`);
+    }
+
+    // Inherit telegramChatId automatically if another key for the same real email already linked Telegram
+    let inheritedTelegramChatId = data.telegramChatId?.trim() || undefined;
+    const isPlaceholderEmail = email.endsWith('@client.internal') || email.endsWith('@karviontechnologies.in');
+    if (!inheritedTelegramChatId && !isPlaceholderEmail) {
+      const sibling = await Customer.findOne({
+        email,
+        status: { $ne: 'deleted' },
+        telegramChatId: { $exists: true, $nin: [null, ''] },
+      })
+        .select('telegramChatId')
+        .lean();
+      if (sibling?.telegramChatId) {
+        inheritedTelegramChatId = sibling.telegramChatId;
+      }
     }
 
     const validityDays = data.validityDays && Number(data.validityDays) > 0 ? Number(data.validityDays) : 30;
@@ -80,6 +98,7 @@ export class CustomerService {
       allowedIps: data.allowedIps || [],
       tags: data.tags || [],
       developerTag: data.developerTag && data.developerTag.trim() ? data.developerTag.trim() : 'arjunkahar',
+      telegramChatId: inheritedTelegramChatId,
       price: data.price !== undefined ? Number(data.price) : 0,
       currency: data.currency || 'USD',
       expiresAt,

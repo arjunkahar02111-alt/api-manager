@@ -43,6 +43,8 @@ export class BillingService {
     apiId?: string;
     costPerHit?: number;
     enablePaidMode?: boolean;
+    clearAllCredits?: boolean;
+    creditUnits?: number;
   }) {
     const customer = await Customer.findById(params.customerId);
     if (!customer || customer.status === 'deleted') {
@@ -61,21 +63,61 @@ export class BillingService {
       }
     }
 
-    const tokenCalc = await SettingsService.calculateTokensForAmount(Math.abs(params.amount), resolvedCost);
-    const creditsGranted = params.type !== 'debit' ? tokenCalc.tokens : undefined;
-
-    const delta = params.type === 'debit' ? -Math.abs(params.amount) : Math.abs(params.amount);
     const currentBal = Number(customer.walletBalance || 0);
-    const nextBal = Number((currentBal + delta).toFixed(2));
-    if (nextBal < 0) {
-      throw new ValidationError('Insufficient wallet balance for debit');
+    const currentCredits = Number((customer as any).credits ?? Math.floor(currentBal));
+    const absAmount = Math.abs(Number(params.amount) || 0);
+
+    if (params.clearAllCredits) {
+      customer.walletBalance = 0;
+      (customer as any).credits = 0;
+      await customer.save();
+      await this.invalidateCustomerKeyCache(customer._id.toString());
+
+      const tx = await WalletTransaction.create({
+        customerId: customer._id.toString(),
+        type: 'debit',
+        amount: currentBal,
+        balanceAfter: 0,
+        currency: customer.currency || 'INR',
+        description: params.description || 'All credits cleared by administrator',
+        referenceId: params.referenceId,
+        apiId: params.apiId,
+        apiSlug,
+        creditsGranted: -currentCredits,
+        createdBy: params.createdBy,
+      });
+
+      SocketService.broadcastToAdmin('client:updated', {
+        customerId: customer._id.toString(),
+        action: 'wallet_updated',
+        walletBalance: 0,
+        credits: 0,
+      });
+
+      return { customer, transaction: tx, creditsGranted: -currentCredits, credits: 0, costPerHit: resolvedCost, apiSlug };
     }
 
-    const currentCredits = Number((customer as any).credits ?? Math.floor(currentBal));
-    const creditsDelta =
-      params.type === 'debit'
-        ? -Math.max(1, tokenCalc.tokens)
-        : (creditsGranted ?? 0);
+    const tokenCalc = await SettingsService.calculateTokensForAmount(absAmount, resolvedCost);
+    const delta = params.type === 'debit' ? -absAmount : absAmount;
+    const rawNextBal = Number((currentBal + delta).toFixed(2));
+
+    if (params.type === 'debit' && currentBal <= 0 && currentCredits <= 0) {
+      throw new ValidationError('Insufficient wallet balance or credits for debit');
+    }
+
+    const nextBal = Math.max(0, rawNextBal);
+    const effectiveRate = tokenCalc.effectiveRateInr > 0 ? tokenCalc.effectiveRateInr : 1;
+    const cumulativeBonusTokens =
+      params.type !== 'debit' && tokenCalc.tokens === 0 && absAmount > 0
+        ? Math.max(0, Math.floor(nextBal / effectiveRate) - Math.floor(currentBal / effectiveRate))
+        : tokenCalc.tokens;
+    const creditsGranted = params.type !== 'debit' ? cumulativeBonusTokens : undefined;
+
+    const debitTokens =
+      params.creditUnits !== undefined && params.creditUnits > 0
+        ? Math.round(params.creditUnits)
+        : Math.max(1, tokenCalc.tokens || Math.round(absAmount));
+    const creditsDelta = params.type === 'debit' ? -debitTokens : (creditsGranted ?? 0);
     const nextCredits = Math.max(0, currentCredits + creditsDelta);
 
     customer.walletBalance = nextBal;
@@ -97,12 +139,12 @@ export class BillingService {
         ? `${params.description} (${creditsGranted} credits @ ${customer.currency || 'INR'} ${resolvedCost}/hit${apiSlug ? ` for ${apiSlug}` : ''})`
         : creditsGranted !== undefined
           ? `${params.description} (+${creditsGranted} API credits)`
-          : params.description;
+          : `${params.description} (-${debitTokens} API credits)`;
 
     const tx = await WalletTransaction.create({
       customerId: customer._id.toString(),
       type: params.type,
-      amount: Math.abs(params.amount),
+      amount: absAmount,
       balanceAfter: nextBal,
       currency: customer.currency || 'INR',
       description: enrichedDesc,
@@ -110,7 +152,7 @@ export class BillingService {
       apiId: params.apiId,
       apiSlug,
       costPerHit: resolvedCost,
-      creditsGranted,
+      creditsGranted: params.type === 'debit' ? -debitTokens : creditsGranted,
       createdBy: params.createdBy,
     });
 
@@ -298,10 +340,12 @@ export class BillingService {
     if (!paymentLinkUrl && rzpCfg.razorpayMeUrl && provider === 'generic_webhook') {
       const base = rzpCfg.razorpayMeUrl.trim().replace(/\/+$/, '');
       const normalized = base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`;
-      paymentLinkUrl = normalized;
+      const amtSuffix = Number(params.amount) > 0 && !/\/\d+(\.\d+)?$/.test(normalized) ? `/${params.amount}` : '';
+      paymentLinkUrl = `${normalized}${amtSuffix}`;
       provider = 'razorpay_me';
     }
 
+    const checkoutFallbackUrl = `https://api.karviontechnologies.in/pay/${orderId}`;
     const order = await PaymentOrder.create({
       orderId,
       provider,
@@ -318,7 +362,7 @@ export class BillingService {
       razorpayPaymentLinkId,
       razorpayQrId,
       razorpayQrImageUrl,
-      qrCodeData: qrCodeData || paymentLinkUrl || undefined,
+      qrCodeData: qrCodeData || paymentLinkUrl || checkoutFallbackUrl,
       cashfreeOrderId,
       cashfreePaymentSessionId,
       metadata: params.metadata,
@@ -340,34 +384,54 @@ export class BillingService {
     let walletBalance: number | undefined;
     const targetCustomerId = order.customerId;
 
-    if (order.purpose === 'new_key_provision' && !targetCustomerId) {
-      const uname = (order.customerUsername || `client_${crypto.randomBytes(3).toString('hex')}`).toLowerCase();
+    const shouldProvisionSeparateKey =
+      order.purpose === 'new_key_provision' && (!targetCustomerId || order.metadata?.separateKey === true);
+
+    if (shouldProvisionSeparateKey) {
+      const parentCust = targetCustomerId ? await Customer.findById(targetCustomerId).lean() : null;
+      const baseName = (
+        parentCust?.username ||
+        order.customerUsername ||
+        `client_${crypto.randomBytes(3).toString('hex')}`
+      )
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_');
+      const existingWithUsername = await Customer.findOne({ username: baseName, status: { $ne: 'deleted' } }).lean();
+      const uname = existingWithUsername ? `${baseName}_${crypto.randomBytes(2).toString('hex')}` : baseName;
+
       const { rawKey, keyPrefix, keyHash } = generateApiKey();
+      const targetApiId = calcOpts?.apiId || order.metadata?.apiId;
       const effectiveCost = calcOpts?.costPerHit || order.metadata?.costPerHit;
       const tokenCalc = await SettingsService.calculateTokensForAmount(order.amount, effectiveCost);
       creditsGranted = tokenCalc.tokens;
       const initialLimit = Math.max(5000, creditsGranted);
+      const allowedApis = targetApiId ? [String(targetApiId)] : ['*'];
+
       const created = await Customer.create({
         username: uname,
-        fullName: uname,
-        email: `${uname}@karviontechnologies.in`,
+        fullName: parentCust?.fullName || uname,
+        email: parentCust?.email || `${uname}@karviontechnologies.in`,
         status: 'active',
         dailyRequestLimit: initialLimit,
         monthlyRequestLimit: Math.max(150000, creditsGranted),
         lifetimeRequestLimit: Math.max(1000000, creditsGranted),
+        allowedApis,
         expiresAt: new Date(Date.now() + (order.extendDays || 30) * 86400000),
         walletBalance: order.amount,
         credits: creditsGranted,
         billingMode: 'wallet',
         currency: order.currency,
-        telegramChatId: order.metadata?.telegramChatId ? String(order.metadata.telegramChatId) : undefined,
+        telegramChatId:
+          order.metadata?.telegramChatId
+            ? String(order.metadata.telegramChatId)
+            : parentCust?.telegramChatId || undefined,
         createdBy: sourceLabel,
       });
       await ApiKey.create({
         customerId: created._id.toString(),
         keyHash,
         keyPrefix,
-        name: 'Auto-Provisioned Key',
+        name: targetApiId ? `API Key (${order.metadata?.apiSlug || targetApiId})` : 'Auto-Provisioned Key',
         status: 'active',
       });
       order.customerId = created._id.toString();
@@ -382,12 +446,23 @@ export class BillingService {
         currency: order.currency,
         description: `Initial credit balance from ${order.orderId} (+${creditsGranted} API credits)`,
         referenceId: providerPaymentId || order.orderId,
-        apiId: calcOpts?.apiId || order.metadata?.apiId,
+        apiId: targetApiId,
         costPerHit: effectiveCost,
         creditsGranted,
         createdBy: sourceLabel,
       });
     } else if (targetCustomerId) {
+      const targetApiId = calcOpts?.apiId || order.metadata?.apiId;
+      if (targetApiId) {
+        const custDoc = await Customer.findById(targetCustomerId);
+        if (custDoc && Array.isArray(custDoc.allowedApis) && !custDoc.allowedApis.includes('*')) {
+          if (!custDoc.allowedApis.includes(String(targetApiId))) {
+            custDoc.allowedApis.push(String(targetApiId));
+            await custDoc.save();
+            await this.invalidateCustomerKeyCache(custDoc._id.toString());
+          }
+        }
+      }
       if (order.purpose === 'plan_renewal') {
         const cust = await Customer.findById(targetCustomerId);
         if (cust) {

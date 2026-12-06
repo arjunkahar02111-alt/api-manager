@@ -15,7 +15,7 @@ export const AdminPayments: React.FC = () => {
   const [customers, setCustomers] = useState<any[]>([]);
   const [apis, setApis] = useState<any[]>([]);
   const [integrations, setIntegrations] = useState<any>(null);
-  const [tokenFormula, setTokenFormula] = useState({ inrPerToken: 1, minPaymentInr: 10, bonusPercent: 0 });
+  const [tokenFormula, setTokenFormula] = useState({ inrPerToken: 1, minPaymentInr: 1, bonusPercent: 0 });
   const [savingFormula, setSavingFormula] = useState(false);
   const [loading, setLoading] = useState(true);
   const [checkingOrderId, setCheckingOrderId] = useState<string | null>(null);
@@ -56,7 +56,7 @@ export const AdminPayments: React.FC = () => {
     if (formulaRes.success && formulaRes.data) {
       setTokenFormula({
         inrPerToken: Number(formulaRes.data.inrPerToken || 1),
-        minPaymentInr: Number(formulaRes.data.minPaymentInr || 10),
+        minPaymentInr: Number(formulaRes.data.minPaymentInr || 1),
         bonusPercent: Number(formulaRes.data.bonusPercent || 0),
       });
     }
@@ -139,6 +139,30 @@ export const AdminPayments: React.FC = () => {
             creditsGranted > 0 && walletForm.type !== 'debit' ? ` (+${creditsGranted} tokens unlocked)` : ''
           }`
         : res.error?.message || 'Failed'
+    );
+    fetchPayments();
+  };
+
+  const handleClearAllCredits = async () => {
+    if (!walletForm.customerId) return;
+    setActionMsg(null);
+    const res = await apiRequest(
+      `/api/v1/admin/billing/customers/${walletForm.customerId}/wallet`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amount: 0,
+          type: 'debit',
+          clearAllCredits: true,
+          description: 'All credits cleared by administrator',
+        }),
+      },
+      'admin'
+    );
+    setActionMsg(
+      res.success
+        ? `All credits deleted! Unified Balance is now 0 API Credits (= INR 0).`
+        : res.error?.message || 'Failed to clear credits'
     );
     fetchPayments();
   };
@@ -481,9 +505,18 @@ export const AdminPayments: React.FC = () => {
               = {calcCredits(Number(walletForm.amount), Number(walletForm.costPerHit))} Unified Credits (Tokens)
             </span>
           </div>
-          <button type="submit" className="px-4 py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase">
-            Update Client Credits
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className="px-4 py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase">
+              Update Client Credits
+            </button>
+            <button
+              type="button"
+              onClick={handleClearAllCredits}
+              className="px-4 py-2 bg-rose-950/60 hover:bg-rose-800/80 border border-rose-500/40 text-rose-200 text-xs font-bold uppercase"
+            >
+              Delete All Credits
+            </button>
+          </div>
         </form>
 
         <form onSubmit={handleCreateOrder} className="bg-[#100D17] border border-[#2A1A4A] p-5 space-y-3">

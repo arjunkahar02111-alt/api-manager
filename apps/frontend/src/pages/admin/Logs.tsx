@@ -167,6 +167,14 @@ export const AdminLogs: React.FC = () => {
                       >
                         {l.statusCode}
                       </span>
+                      {l.creditCharged === false && (
+                        <span
+                          className="ml-2 inline-block px-1.5 py-0.5 text-[9px] font-bold uppercase border border-cyan-500/40 bg-cyan-950/60 text-cyan-300"
+                          title={l.creditSkipReason || 'Credit protected'}
+                        >
+                          NO CREDIT CUT
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-6 text-white font-bold">{l.durationMs}ms</td>
                     <td className="py-3.5 px-6 text-[#A3A3A3]">
@@ -229,6 +237,14 @@ export const AdminLogs: React.FC = () => {
               <div className="flex justify-between items-center text-[#737373]">
                 <span>TIMESTAMP:</span>
                 <span className="text-[#A3A3A3]">{new Date(selectedLog.createdAt || selectedLog.timestamp).toISOString()}</span>
+              </div>
+              <div className="flex justify-between items-center text-[#737373]">
+                <span>CREDIT BILLING:</span>
+                <span className={`font-bold ${selectedLog.creditCharged === false ? 'text-cyan-300' : 'text-[#22C55E]'}`}>
+                  {selectedLog.creditCharged === false
+                    ? `NO CREDIT CUT (${selectedLog.creditSkipReason || 'PROTECTED'})`
+                    : 'CHARGED (-1 CREDIT)'}
+                </span>
               </div>
               {selectedLog.userAgent && (
                 <div className="pt-2 border-t border-[#262626] text-[#737373]">
