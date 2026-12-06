@@ -134,4 +134,30 @@ router.post('/integrations/telegram/test', requireSuperAdmin, async (_req, res, 
   }
 });
 
+router.get('/token-formula', requireSuperAdmin, async (_req, res, next) => {
+  try {
+    const formula = await SettingsService.getTokenFormula();
+    return sendSuccess(res, formula);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/token-formula', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const { inrPerToken, minPaymentInr, bonusPercent } = req.body || {};
+    const updated = await SettingsService.setTokenFormula(
+      {
+        inrPerToken: Number(inrPerToken),
+        minPaymentInr: minPaymentInr !== undefined ? Number(minPaymentInr) : undefined,
+        bonusPercent: bonusPercent !== undefined ? Number(bonusPercent) : undefined,
+      },
+      req.admin!.username
+    );
+    return sendSuccess(res, updated, 'Token conversion formula updated globally');
+  } catch (err) {
+    next(err);
+  }
+});
+
 export default router;

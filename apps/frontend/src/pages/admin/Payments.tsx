@@ -3,10 +3,10 @@ import { Link } from 'react-router-dom';
 import { apiRequest } from '../../services/api';
 import { CheckCircle2, RefreshCw, Wallet, Link2, Calculator, ShieldCheck, Zap, Settings } from 'lucide-react';
 
-const calcCredits = (amount: number, costPerHit: number): number => {
+const calcCredits = (amount: number, costPerHit: number, bonusPercent = 0): number => {
   if (!Number.isFinite(amount) || amount <= 0) return 0;
   if (!Number.isFinite(costPerHit) || costPerHit <= 0) return Math.floor(amount);
-  return Math.floor(amount / costPerHit);
+  return Math.floor((amount * (1 + Math.max(0, bonusPercent) / 100)) / costPerHit);
 };
 
 export const AdminPayments: React.FC = () => {
@@ -15,6 +15,8 @@ export const AdminPayments: React.FC = () => {
   const [customers, setCustomers] = useState<any[]>([]);
   const [apis, setApis] = useState<any[]>([]);
   const [integrations, setIntegrations] = useState<any>(null);
+  const [tokenFormula, setTokenFormula] = useState({ inrPerToken: 1, minPaymentInr: 10, bonusPercent: 0 });
+  const [savingFormula, setSavingFormula] = useState(false);
   const [loading, setLoading] = useState(true);
   const [checkingOrderId, setCheckingOrderId] = useState<string | null>(null);
   const [walletForm, setWalletForm] = useState({
@@ -40,16 +42,24 @@ export const AdminPayments: React.FC = () => {
 
   const fetchPayments = async () => {
     setLoading(true);
-    const [ordRes, txRes, custRes, apiRes, intRes] = await Promise.all([
+    const [ordRes, txRes, custRes, apiRes, intRes, formulaRes] = await Promise.all([
       apiRequest('/api/v1/admin/billing/orders', {}, 'admin'),
       apiRequest('/api/v1/admin/billing/transactions', {}, 'admin'),
       apiRequest('/api/v1/admin/customers?limit=100', {}, 'admin'),
       apiRequest('/api/v1/admin/apis?limit=100', {}, 'admin'),
       apiRequest('/api/v1/admin/system/integrations', {}, 'admin'),
+      apiRequest('/api/v1/admin/system/token-formula', {}, 'admin'),
     ]);
     if (ordRes.success) setOrders(ordRes.data || []);
     if (txRes.success) setTransactions(txRes.data || []);
     if (intRes.success) setIntegrations(intRes.data);
+    if (formulaRes.success && formulaRes.data) {
+      setTokenFormula({
+        inrPerToken: Number(formulaRes.data.inrPerToken || 1),
+        minPaymentInr: Number(formulaRes.data.minPaymentInr || 10),
+        bonusPercent: Number(formulaRes.data.bonusPercent || 0),
+      });
+    }
     if (apiRes.success) {
       const apiList = apiRes.data || [];
       setApis(apiList);
@@ -75,6 +85,30 @@ export const AdminPayments: React.FC = () => {
       }
     }
     setLoading(false);
+  };
+
+  const handleSaveTokenFormula = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingFormula(true);
+    setActionMsg(null);
+    const res = await apiRequest(
+      '/api/v1/admin/system/token-formula',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          inrPerToken: Number(tokenFormula.inrPerToken),
+          minPaymentInr: Number(tokenFormula.minPaymentInr),
+          bonusPercent: Number(tokenFormula.bonusPercent),
+        }),
+      },
+      'admin'
+    );
+    setSavingFormula(false);
+    setActionMsg(
+      res.success
+        ? `Token conversion formula saved! ₹${tokenFormula.inrPerToken} = 1 Token (₹100 → ${calcCredits(100, tokenFormula.inrPerToken, tokenFormula.bonusPercent)} Tokens)`
+        : res.error?.message || 'Failed to save formula'
+    );
   };
 
   const handleWalletAdjust = async (e: React.FormEvent) => {
@@ -208,6 +242,66 @@ export const AdminPayments: React.FC = () => {
       {actionMsg && (
         <div className="p-3 bg-[#100D17] border border-[#A020F0]/50 text-xs text-purple-200">{actionMsg}</div>
       )}
+
+      {/* Customizable Token Conversion Formula */}
+      <form onSubmit={handleSaveTokenFormula} className="bg-[#100D17] border-2 border-[#A020F0]/50 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2A1A4A] pb-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
+            <Calculator className="w-4 h-4 text-[#C77DFF]" /> Global Automated Payment → Token Formula
+          </div>
+          <span className="text-[11px] text-emerald-400 font-bold">
+            Live Preview: ₹100 = {calcCredits(100, tokenFormula.inrPerToken, tokenFormula.bonusPercent)} API Tokens
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs items-end">
+          <div>
+            <label className="block text-[10px] text-[#7A7185] uppercase mb-1">INR Cost Per 1 Token (₹)</label>
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
+              required
+              value={tokenFormula.inrPerToken}
+              onChange={(e) => setTokenFormula({ ...tokenFormula, inrPerToken: Number(e.target.value) })}
+              className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] px-3 py-2 text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] text-[#7A7185] uppercase mb-1">Minimum Top-up (₹)</label>
+            <input
+              type="number"
+              min="1"
+              step="1"
+              required
+              value={tokenFormula.minPaymentInr}
+              onChange={(e) => setTokenFormula({ ...tokenFormula, minPaymentInr: Number(e.target.value) })}
+              className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] px-3 py-2 text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] text-[#7A7185] uppercase mb-1">Bonus Tokens (%)</label>
+            <input
+              type="number"
+              min="0"
+              max="500"
+              step="1"
+              value={tokenFormula.bonusPercent}
+              onChange={(e) => setTokenFormula({ ...tokenFormula, bonusPercent: Number(e.target.value) })}
+              className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] px-3 py-2 text-white"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={savingFormula}
+            className="py-2 px-4 bg-[#A020F0] hover:bg-[#7B2FFF] disabled:opacity-50 text-white text-xs font-bold uppercase"
+          >
+            {savingFormula ? 'Saving Formula...' : 'Save Token Formula'}
+          </button>
+        </div>
+        <p className="text-[11px] text-[#A39BAD]">
+          Example: Set <strong>INR Cost Per 1 Token = 2</strong> so ₹2 = 1 Token (₹100 payment automatically delivers 50 Tokens on /pay and Telegram Bot).
+        </p>
+      </form>
 
       {/* Automated Orders Table */}
       <div className="bg-[#100D17] border border-[#2A1A4A] overflow-hidden">

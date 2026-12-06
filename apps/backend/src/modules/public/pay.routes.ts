@@ -9,8 +9,9 @@ const router = Router();
 
 router.get('/config', async (_req, res, next) => {
   try {
-    const [rzpCfg, activeApis] = await Promise.all([
+    const [rzpCfg, tokenFormula, activeApis] = await Promise.all([
       SettingsService.getRazorpayConfig(),
+      SettingsService.getTokenFormula(),
       ApiCatalog.find({ status: 'active' })
         .select('_id name slug gatewayPath pricePerCall category')
         .sort({ pricePerCall: -1, name: 1 })
@@ -25,6 +26,7 @@ router.get('/config', async (_req, res, next) => {
       cashfreeEnv: rzpCfg.cashfreeEnv,
       hasUpiVpa: Boolean(rzpCfg.upiVpa),
       upiPayeeName: rzpCfg.upiPayeeName,
+      tokenFormula,
       telegramBotUrl: 'https://t.me/Apimanagerarjunbot?start=topup',
       apis: activeApis.map((a) => ({
         id: a._id.toString(),
@@ -43,9 +45,10 @@ router.get('/config', async (_req, res, next) => {
 router.post('/orders', async (req, res, next) => {
   try {
     const { apiKey, username, amount, apiId, purpose } = req.body || {};
+    const tokenFormula = await SettingsService.getTokenFormula();
     const parsedAmount = Number(amount);
-    if (!Number.isFinite(parsedAmount) || parsedAmount < 10 || parsedAmount > 500000) {
-      throw new ValidationError('Amount must be between INR 10 and INR 500000');
+    if (!Number.isFinite(parsedAmount) || parsedAmount < tokenFormula.minPaymentInr || parsedAmount > 500000) {
+      throw new ValidationError(`Amount must be between INR ${tokenFormula.minPaymentInr} and INR 500000`);
     }
 
     let customerId: string | undefined;
@@ -92,7 +95,8 @@ router.post('/orders', async (req, res, next) => {
     );
 
     const rzpCfg = await SettingsService.getRazorpayConfig();
-    const estimatedCredits = costPerHit ? Math.floor(parsedAmount / costPerHit) : Math.floor(parsedAmount);
+    const tokenCalc = await SettingsService.calculateTokensForAmount(parsedAmount, costPerHit);
+    const estimatedCredits = tokenCalc.tokens;
     return sendSuccess(
       res,
       {
@@ -105,13 +109,17 @@ router.post('/orders', async (req, res, next) => {
         upiUri: order.upiUri,
         razorpayKeyId: order.razorpayOrderId ? rzpCfg.keyId : undefined,
         razorpayOrderId: order.razorpayOrderId,
+        razorpayQrId: order.razorpayQrId,
+        razorpayQrImageUrl: order.razorpayQrImageUrl,
+        qrCodeData: order.qrCodeData,
         cashfreeOrderId: order.cashfreeOrderId,
         cashfreePaymentSessionId: order.cashfreePaymentSessionId,
         cashfreeEnv: order.cashfreePaymentSessionId ? rzpCfg.cashfreeEnv : undefined,
         customerUsername: order.customerUsername,
         purpose: order.purpose,
-        costPerHit,
+        costPerHit: tokenCalc.effectiveRateInr,
         estimatedCredits,
+        tokenFormula: tokenCalc.formula,
         createdAt: order.createdAt,
       },
       'Payment order created',
@@ -160,6 +168,9 @@ router.get('/orders/:orderId', async (req, res, next) => {
       upiUri: order.upiUri,
       razorpayKeyId: order.razorpayOrderId ? rzpCfg.keyId : undefined,
       razorpayOrderId: order.razorpayOrderId,
+      razorpayQrId: order.razorpayQrId,
+      razorpayQrImageUrl: order.razorpayQrImageUrl,
+      qrCodeData: order.qrCodeData,
       cashfreeOrderId: order.cashfreeOrderId,
       cashfreePaymentSessionId: order.cashfreePaymentSessionId,
       cashfreeEnv: order.cashfreePaymentSessionId ? rzpCfg.cashfreeEnv : undefined,

@@ -763,6 +763,9 @@ export interface IPaymentOrder {
   upiUri?: string;
   razorpayOrderId?: string;
   razorpayPaymentLinkId?: string;
+  razorpayQrId?: string;
+  razorpayQrImageUrl?: string;
+  qrCodeData?: string;
   cashfreeOrderId?: string;
   cashfreePaymentSessionId?: string;
   providerPaymentId?: string;

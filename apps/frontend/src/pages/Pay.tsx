@@ -35,8 +35,6 @@ export const PublicPayPage: React.FC = () => {
 
   const [order, setOrder] = useState<any>(null);
   const [qrSvg, setQrSvg] = useState<string>('');
-  const [utrInput, setUtrInput] = useState('');
-  const [showManualLookup, setShowManualLookup] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [openingCheckout, setOpeningCheckout] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
@@ -58,11 +56,10 @@ export const PublicPayPage: React.FC = () => {
     const res = await apiRequest(`/api/v1/pay/orders/${id}${activeCheck ? '?check=1' : ''}`, {}, 'none');
     if (res.success && res.data) {
       setOrder(res.data);
-      if (res.data.submittedUtr && !utrInput) setUtrInput(res.data.submittedUtr);
       if (res.data.status === 'paid') {
         setFeedback({
           type: 'success',
-          text: `Payment Confirmed (${res.data.currency} ${res.data.amount})! Credits are live in your wallet.`,
+          text: `Payment Confirmed (${res.data.currency} ${res.data.amount})! Tokens are live in your account.`,
         });
       }
     } else if (res.error?.message) {
@@ -78,9 +75,9 @@ export const PublicPayPage: React.FC = () => {
     loadOrder(routeOrderId, true);
   }, [routeOrderId]);
 
-  // Generate QR SVG whenever order.upiUri or order.paymentLinkUrl changes
+  // Generate QR SVG whenever order.qrCodeData / upiUri / paymentLinkUrl changes
   useEffect(() => {
-    const target = order?.upiUri || order?.paymentLinkUrl;
+    const target = order?.qrCodeData || order?.upiUri || order?.paymentLinkUrl || (order?.orderId ? window.location.href : '');
     if (!target) {
       setQrSvg('');
       return;
@@ -93,7 +90,7 @@ export const PublicPayPage: React.FC = () => {
     })
       .then(setQrSvg)
       .catch(() => setQrSvg(''));
-  }, [order?.upiUri, order?.paymentLinkUrl]);
+  }, [order?.qrCodeData, order?.upiUri, order?.paymentLinkUrl, order?.orderId]);
 
   // Real-time Socket.IO subscription + lightweight fallback poll while order is pending
   useEffect(() => {
@@ -137,10 +134,13 @@ export const PublicPayPage: React.FC = () => {
   }, [order?.orderId, routeOrderId, order?.status]);
 
   const selectedApi = (config?.apis || []).find((a: any) => a.id === selectedApiId);
+  const formulaRate = Number(config?.tokenFormula?.inrPerToken || 1);
+  const formulaBonus = Number(config?.tokenFormula?.bonusPercent || 0);
+  const minPayment = Number(config?.tokenFormula?.minPaymentInr || 10);
   const calcHits =
     selectedApi && selectedApi.pricePerCall > 0
       ? Math.floor(Number(amount || 0) / Number(selectedApi.pricePerCall))
-      : Math.floor(Number(amount || 0));
+      : Math.floor((Number(amount || 0) * (1 + formulaBonus / 100)) / formulaRate);
 
   const launchRazorpayCheckout = async (ord: any) => {
     if (!ord?.razorpayOrderId || !ord?.razorpayKeyId) return;
@@ -228,41 +228,6 @@ export const PublicPayPage: React.FC = () => {
       }
     } else {
       setFeedback({ type: 'error', text: res.error?.message || 'Unable to create order' });
-    }
-  };
-
-  const handleInstantVerify = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!order?.orderId) return;
-    setVerifying(true);
-    setFeedback(null);
-    const res = await apiRequest(
-      `/api/v1/pay/orders/${order.orderId}/verify`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ utr: utrInput.trim() || undefined }),
-      },
-      'none'
-    );
-    setVerifying(false);
-    if (res.success && res.data) {
-      if (res.data.provisionedKey) setProvisionedKey(res.data.provisionedKey);
-      setOrder((prev: any) => ({
-        ...(prev || {}),
-        status: res.data.status,
-        utr: res.data.utr || prev?.utr,
-        providerPaymentId: res.data.providerPaymentId || prev?.providerPaymentId,
-        creditsGranted: res.data.creditsGranted ?? prev?.creditsGranted,
-        walletBalance: res.data.walletBalance ?? prev?.walletBalance,
-        verificationSource: res.data.source || prev?.verificationSource,
-        paidAt: res.data.paidAt || prev?.paidAt,
-      }));
-      setFeedback({
-        type: res.data.verified ? 'success' : 'info',
-        text: res.data.message || 'Verification checked.',
-      });
-    } else {
-      setFeedback({ type: 'error', text: res.error?.message || 'Verification failed' });
     }
   };
 
@@ -386,7 +351,7 @@ export const PublicPayPage: React.FC = () => {
                 ))}
                 <input
                   type="number"
-                  min={10}
+                  min={minPayment}
                   max={500000}
                   value={amount}
                   onChange={(e) => setAmount(Number(e.target.value))}
@@ -395,33 +360,31 @@ export const PublicPayPage: React.FC = () => {
               </div>
             </div>
 
-            {config?.apis?.length > 0 && (
-              <div className="bg-[#050508] border border-[#2A1A4A] p-4 space-y-2 text-xs">
+            <div className="bg-[#050508] border border-[#2A1A4A] p-4 space-y-2 text-xs">
+              {config?.apis?.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[#A39BAD]">Per-Hit API Credit Calculator</span>
+                  <span className="text-[#A39BAD]">Token Conversion Calculator (₹{formulaRate} = 1 Token)</span>
                   <select
                     value={selectedApiId}
                     onChange={(e) => setSelectedApiId(e.target.value)}
                     className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-white"
                   >
-                    <option value="">General Wallet Top-up</option>
+                    <option value="">Universal API Tokens (₹{formulaRate}/token)</option>
                     {config.apis.map((api: any) => (
                       <option key={api.id} value={api.id}>
-                        {api.name} ({api.pricePerCall > 0 ? `₹${api.pricePerCall}/hit` : 'Plan Quota'})
+                        {api.name} ({api.pricePerCall > 0 ? `₹${api.pricePerCall}/token` : `₹${formulaRate}/token`})
                       </option>
                     ))}
                   </select>
                 </div>
-                {calcHits !== null && (
-                  <div className="text-emerald-400 font-bold flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    {selectedApi && selectedApi.pricePerCall > 0
-                      ? `₹${amount} ÷ ₹${selectedApi.pricePerCall}/hit = ${calcHits} API Credits (= ${calcHits} Requests)`
-                      : `₹${amount} = ${calcHits} Unified API Credits (= ${calcHits} API Request Tokens)`}
-                  </div>
-                )}
+              )}
+              <div className="text-emerald-400 font-bold flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" />
+                {selectedApi && selectedApi.pricePerCall > 0
+                  ? `₹${amount} ÷ ₹${selectedApi.pricePerCall}/token = ${calcHits} API Tokens (= ${calcHits} Requests)`
+                  : `₹${amount} ÷ ₹${formulaRate}/token${formulaBonus > 0 ? ` (+${formulaBonus}% bonus)` : ''} = ${calcHits} API Tokens (= ${calcHits} Requests)`}
               </div>
-            )}
+            </div>
 
             <button
               type="submit"
@@ -501,7 +464,6 @@ export const PublicPayPage: React.FC = () => {
                 onClick={() => {
                   setOrder(null);
                   setProvisionedKey(null);
-                  setUtrInput('');
                   setFeedback(null);
                   navigate('/pay', { replace: true });
                 }}
@@ -538,9 +500,13 @@ export const PublicPayPage: React.FC = () => {
                 </div>
               </div>
 
-              {qrSvg && (
+              {order.razorpayQrImageUrl ? (
+                <div className="bg-white p-2 w-fit mx-auto border-4 border-[#A020F0]">
+                  <img src={order.razorpayQrImageUrl} alt="Razorpay UPI QR" className="w-56 h-56 object-contain" />
+                </div>
+              ) : qrSvg ? (
                 <div className="bg-white p-3 w-fit mx-auto border-4 border-[#A020F0]" dangerouslySetInnerHTML={{ __html: qrSvg }} />
-              )}
+              ) : null}
 
               <div className="space-y-2.5 text-xs">
                 {order.razorpayOrderId && order.razorpayKeyId && (
@@ -617,9 +583,9 @@ export const PublicPayPage: React.FC = () => {
                   <span className="text-[#C77DFF] font-bold uppercase">{order.provider}</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[#7A7185] uppercase text-[10px]">Credits Upon Settlement</span>
+                  <span className="text-[#7A7185] uppercase text-[10px]">Tokens Upon Settlement</span>
                   <span className="text-emerald-400 font-bold">
-                    +{order.costPerHit ? Math.floor(order.amount / order.costPerHit) : Math.floor(order.amount)} API Credits
+                    +{order.estimatedCredits ?? (order.costPerHit ? Math.floor(order.amount / order.costPerHit) : Math.floor(order.amount / formulaRate))} API Tokens
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -635,36 +601,12 @@ export const PublicPayPage: React.FC = () => {
                 className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold uppercase flex items-center justify-center gap-2"
               >
                 <RefreshCw className={`w-4 h-4 ${verifying ? 'animate-spin' : ''}`} />
-                Check Gateway Settlement Status Now
+                Sync Gateway Settlement Status Now
               </button>
 
-              <div className="pt-2 border-t border-[#1F1930] text-[11px] text-[#7A7185]">
-                <button
-                  type="button"
-                  onClick={() => setShowManualLookup(!showManualLookup)}
-                  className="text-[#C77DFF] hover:underline"
-                >
-                  {showManualLookup ? 'Hide Transaction ID Lookup' : 'Already paid? Verify by Razorpay ID / 12-digit UTR'}
-                </button>
-                {showManualLookup && (
-                  <form onSubmit={handleInstantVerify} className="mt-3 space-y-2">
-                    <input
-                      type="text"
-                      value={utrInput}
-                      onChange={(e) => setUtrInput(e.target.value)}
-                      placeholder="12-digit UTR / pay_..."
-                      className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] outline-none px-3 py-2 text-white"
-                    />
-                    <button
-                      type="submit"
-                      disabled={verifying}
-                      className="w-full py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase"
-                    >
-                      {verifying ? 'Verifying with Gateway API...' : 'Auto-Verify Reference'}
-                    </button>
-                  </form>
-                )}
-              </div>
+              <p className="text-[11px] text-[#7A7185]">
+                Scan the QR code or click Pay above. As soon as your bank/gateway confirms settlement, your API tokens unlock automatically here and on Telegram.
+              </p>
             </div>
           </div>
         )}

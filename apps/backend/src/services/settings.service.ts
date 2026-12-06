@@ -93,4 +93,74 @@ export class SettingsService {
       cashfreeEnv: resolvedCfEnv,
     };
   }
+
+  static async getTokenFormula(): Promise<{
+    inrPerToken: number;
+    minPaymentInr: number;
+    bonusPercent: number;
+  }> {
+    const [inrPerTokenRaw, minPaymentRaw, bonusRaw] = await Promise.all([
+      this.getSecret('token_formula_inr_per_token'),
+      this.getSecret('token_formula_min_inr'),
+      this.getSecret('token_formula_bonus_percent'),
+    ]);
+
+    const parsedRate = Number(inrPerTokenRaw || process.env.INR_PER_TOKEN || 1);
+    const parsedMin = Number(minPaymentRaw || process.env.MIN_PAYMENT_INR || 10);
+    const parsedBonus = Number(bonusRaw || process.env.TOKEN_BONUS_PERCENT || 0);
+
+    return {
+      inrPerToken: Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 1,
+      minPaymentInr: Number.isFinite(parsedMin) && parsedMin >= 1 ? parsedMin : 10,
+      bonusPercent: Number.isFinite(parsedBonus) && parsedBonus >= 0 ? parsedBonus : 0,
+    };
+  }
+
+  static async setTokenFormula(
+    input: { inrPerToken: number; minPaymentInr?: number; bonusPercent?: number },
+    updatedBy: string
+  ) {
+    const inrPerToken = Number(input.inrPerToken);
+    if (!Number.isFinite(inrPerToken) || inrPerToken <= 0) {
+      throw new Error('inrPerToken must be greater than 0');
+    }
+    const minPaymentInr =
+      input.minPaymentInr !== undefined && Number.isFinite(Number(input.minPaymentInr)) && Number(input.minPaymentInr) >= 1
+        ? Number(input.minPaymentInr)
+        : 10;
+    const bonusPercent =
+      input.bonusPercent !== undefined && Number.isFinite(Number(input.bonusPercent)) && Number(input.bonusPercent) >= 0
+        ? Number(input.bonusPercent)
+        : 0;
+
+    await Promise.all([
+      this.setSecret('token_formula_inr_per_token', String(inrPerToken), 'INR cost per 1 API Token', updatedBy),
+      this.setSecret('token_formula_min_inr', String(minPaymentInr), 'Minimum payment INR', updatedBy),
+      this.setSecret('token_formula_bonus_percent', String(bonusPercent), 'Bonus token percentage', updatedBy),
+    ]);
+
+    return { inrPerToken, minPaymentInr, bonusPercent };
+  }
+
+  static async calculateTokensForAmount(amountInr: number, apiCostPerHit?: number): Promise<{
+    tokens: number;
+    effectiveRateInr: number;
+    formula: { inrPerToken: number; minPaymentInr: number; bonusPercent: number };
+  }> {
+    const formula = await this.getTokenFormula();
+    const absAmt = Math.max(0, Number(amountInr) || 0);
+    if (apiCostPerHit && apiCostPerHit > 0) {
+      return {
+        tokens: Math.floor(absAmt / apiCostPerHit),
+        effectiveRateInr: apiCostPerHit,
+        formula,
+      };
+    }
+    const effectiveAmt = absAmt * (1 + formula.bonusPercent / 100);
+    return {
+      tokens: Math.floor(effectiveAmt / formula.inrPerToken),
+      effectiveRateInr: formula.inrPerToken,
+      formula,
+    };
+  }
 }

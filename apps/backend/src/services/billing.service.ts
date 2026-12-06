@@ -61,12 +61,8 @@ export class BillingService {
       }
     }
 
-    const creditsGranted =
-      params.type !== 'debit'
-        ? resolvedCost && resolvedCost > 0
-          ? Math.floor(Math.abs(params.amount) / resolvedCost)
-          : Math.floor(Math.abs(params.amount))
-        : undefined;
+    const tokenCalc = await SettingsService.calculateTokensForAmount(Math.abs(params.amount), resolvedCost);
+    const creditsGranted = params.type !== 'debit' ? tokenCalc.tokens : undefined;
 
     const delta = params.type === 'debit' ? -Math.abs(params.amount) : Math.abs(params.amount);
     const currentBal = Number(customer.walletBalance || 0);
@@ -78,7 +74,7 @@ export class BillingService {
     const currentCredits = Number((customer as any).credits ?? Math.floor(currentBal));
     const creditsDelta =
       params.type === 'debit'
-        ? -(resolvedCost && resolvedCost > 0 ? Math.max(1, Math.floor(Math.abs(params.amount) / resolvedCost)) : Math.floor(Math.abs(params.amount)))
+        ? -Math.max(1, tokenCalc.tokens)
         : (creditsGranted ?? 0);
     const nextCredits = Math.max(0, currentCredits + creditsDelta);
 
@@ -157,6 +153,9 @@ export class BillingService {
     let paymentLinkUrl = '';
     let razorpayOrderId: string | undefined;
     let razorpayPaymentLinkId: string | undefined;
+    let razorpayQrId: string | undefined;
+    let razorpayQrImageUrl: string | undefined;
+    let qrCodeData: string | undefined;
     let cashfreeOrderId: string | undefined;
     let cashfreePaymentSessionId: string | undefined;
     let upiUri: string | undefined;
@@ -164,6 +163,7 @@ export class BillingService {
 
     if (rzpCfg.upiVpa && currency === 'INR') {
       upiUri = this.buildUpiUri(rzpCfg.upiVpa, rzpCfg.upiPayeeName, params.amount, orderId);
+      qrCodeData = upiUri;
     }
 
     if (rzpCfg.keyId && rzpCfg.keySecret) {
@@ -195,7 +195,40 @@ export class BillingService {
       }
 
       try {
-        // 1b. Also generate Razorpay Payment Link as secondary shareable checkout URL
+        // 1b. Create Razorpay Dynamic Single-Use UPI QR (auto-confirms on any UPI scan!)
+        if (currency === 'INR') {
+          const qrResp = await request('https://api.razorpay.com/v1/payments/qr_codes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+            body: JSON.stringify({
+              type: 'upi_qr',
+              name: `Karvion ${orderId}`,
+              usage: 'single_use',
+              fixed_amount: true,
+              payment_amount: Math.round(params.amount * 100),
+              description: `Karvion API Tokens (${orderId})`,
+              notes: {
+                karvion_order_id: orderId,
+                customer_id: params.customerId || '',
+                customer_username: params.customerUsername || '',
+                purpose: params.purpose,
+              },
+            }),
+          });
+          const qrData = (await qrResp.body.json()) as any;
+          if (qrResp.statusCode >= 200 && qrResp.statusCode < 300 && qrData?.id) {
+            razorpayQrId = qrData.id;
+            razorpayQrImageUrl = qrData.image_url;
+            if (qrData.qr_string) qrCodeData = qrData.qr_string;
+            provider = 'razorpay';
+          }
+        }
+      } catch (err: any) {
+        console.warn('[BillingService] Razorpay QR creation skipped:', err.message);
+      }
+
+      try {
+        // 1c. Also generate Razorpay Payment Link as secondary shareable checkout URL
         const resp = await request('https://api.razorpay.com/v1/payment_links', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
@@ -283,6 +316,9 @@ export class BillingService {
       upiUri,
       razorpayOrderId,
       razorpayPaymentLinkId,
+      razorpayQrId,
+      razorpayQrImageUrl,
+      qrCodeData: qrCodeData || paymentLinkUrl || undefined,
       cashfreeOrderId,
       cashfreePaymentSessionId,
       metadata: params.metadata,
@@ -308,8 +344,8 @@ export class BillingService {
       const uname = (order.customerUsername || `client_${crypto.randomBytes(3).toString('hex')}`).toLowerCase();
       const { rawKey, keyPrefix, keyHash } = generateApiKey();
       const effectiveCost = calcOpts?.costPerHit || order.metadata?.costPerHit;
-      creditsGranted =
-        effectiveCost && effectiveCost > 0 ? Math.floor(order.amount / effectiveCost) : Math.floor(order.amount);
+      const tokenCalc = await SettingsService.calculateTokensForAmount(order.amount, effectiveCost);
+      creditsGranted = tokenCalc.tokens;
       const initialLimit = Math.max(5000, creditsGranted);
       const created = await Customer.create({
         username: uname,
@@ -507,12 +543,14 @@ export class BillingService {
     let extendDays = Number(payload?.extendDays || 30);
 
     if (provider === 'razorpay') {
-      const entity = payload?.payload?.payment?.entity || payload?.payload?.payment_link?.entity;
-      const notes = entity?.notes || {};
+      const qrEntity = payload?.payload?.qr_code?.entity;
+      const entity = payload?.payload?.payment?.entity || payload?.payload?.payment_link?.entity || qrEntity;
+      const notes = { ...(qrEntity?.notes || {}), ...(entity?.notes || {}) };
       orderId = notes.karvion_order_id || entity?.reference_id || orderId;
       providerPaymentId = entity?.id || providerPaymentId;
       utr = entity?.acquirer_data?.rrn || entity?.acquirer_data?.upi_transaction_id || utr;
       if (entity?.amount) amount = Number(entity.amount) / 100;
+      else if (entity?.payment_amount) amount = Number(entity.payment_amount) / 100;
       customerId = notes.customer_id || customerId;
       customerUsername = notes.customer_username || customerUsername;
       purpose = notes.purpose || purpose;

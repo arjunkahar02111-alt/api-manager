@@ -222,19 +222,32 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
         message: { chat: { id: 5551234 }, text: `/link ${customerRawKey}` },
       });
       expect(linkResult.handled).toBe(true);
-      expect(linkResult.reply).toContain('Linked to account');
+      expect(linkResult.reply).toContain('Linked to');
+      expect(linkResult.reply).toContain('API Tokens Left');
+      expect(linkResult.reply).toContain('Total Payments Made');
 
       const statusResult = await TelegramBotService.processUpdate({
         message: { chat: { id: 5551234 }, text: '/status' },
       });
       expect(statusResult.reply).toContain('addon_v2_client');
+      expect(statusResult.reply).toContain('Purchased / Unlocked APIs');
+
+      const myApisRes = await TelegramBotService.processUpdate({
+        message: { chat: { id: 5551234 }, text: '/myapis' },
+      });
+      expect(myApisRes.reply).toContain('YOUR PURCHASED');
+
+      const myPaymentsRes = await TelegramBotService.processUpdate({
+        message: { chat: { id: 5551234 }, text: '/mypayments' },
+      });
+      expect(myPaymentsRes.reply).toContain('PAYMENT &amp; TOKEN HISTORY');
 
       const adminHealth = await TelegramBotService.processUpdate({
         message: { chat: { id: 999000111 }, text: '/health' },
       });
       expect(adminHealth.reply).toContain('KARVION SYSTEM HEALTH');
 
-      // New user Telegram /topup -> /paid -> Admin /approve with exact paid amount
+      // New user Telegram /topup -> automated webhook settlement (zero manual admin approval)
       const topupRes = await TelegramBotService.processUpdate({
         message: { chat: { id: 777888999 }, from: { username: 'newbuyer' }, text: '/topup 500' },
       });
@@ -243,31 +256,31 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       expect(orderMatch).not.toBeNull();
       const ordId = orderMatch![0];
 
-      const paidClaim = await TelegramBotService.processUpdate({
-        message: { chat: { id: 777888999 }, text: `/paid ${ordId} UTR998877` },
-      });
-      expect(paidClaim.reply).toContain('UTR998877');
+      // Automated webhook confirmation delivers tokens immediately without admin approval
+      const whPayload = { orderId: ordId, amount: 500, paymentId: 'pay_auto_tg_1', utr: '434099887766' };
+      const whSig = crypto
+        .createHmac('sha256', 'karvion_payment_webhook_secret')
+        .update(JSON.stringify(whPayload))
+        .digest('hex');
+      const whConfirm = await request(app)
+        .post('/api/v1/webhooks/payments/generic')
+        .set('x-karvion-signature', whSig)
+        .send(whPayload);
+      expect(whConfirm.status).toBe(200);
+      expect(whConfirm.body.data.order.status).toBe('paid');
 
-      const approveRes = await TelegramBotService.processUpdate({
-        message: { chat: { id: 999000111 }, text: `/approve ${ordId} 750` },
-      });
-      expect(approveRes.reply).toContain('INR 750');
-
-      // Interactive callback buttons: menu:buy -> buy:100 -> menu:apis -> admin:pending -> approve_order:<id>
+      // Interactive callback buttons: menu:buy -> buy:100 -> menu:apis -> buy:custom
       const menuBuyRes = await TelegramBotService.processUpdate({
         callback_query: { id: 'cb_1', from: { id: 5551234, username: 'addon_v2_client' }, message: { chat: { id: 5551234 } }, data: 'menu:buy' },
       });
       expect(menuBuyRes.handled).toBe(true);
-      expect(menuBuyRes.reply).toContain('PURCHASE REAL API CREDITS');
+      expect(menuBuyRes.reply).toContain('AUTOMATED TOKEN CHECKOUT');
 
       const buy100Res = await TelegramBotService.processUpdate({
         callback_query: { id: 'cb_2', from: { id: 5551234, username: 'addon_v2_client' }, message: { chat: { id: 5551234 } }, data: 'buy:100' },
       });
       expect(buy100Res.handled).toBe(true);
       expect(buy100Res.reply).toContain('https://razorpay.me/@arjunkahar');
-      const cbOrdMatch = buy100Res.reply!.match(/ord_[a-f0-9]+/);
-      expect(cbOrdMatch).not.toBeNull();
-      const cbOrdId = cbOrdMatch![0];
 
       const apisRes = await TelegramBotService.processUpdate({
         callback_query: { id: 'cb_3', from: { id: 5551234 }, message: { chat: { id: 5551234 } }, data: 'menu:apis' },
@@ -275,18 +288,18 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       expect(apisRes.handled).toBe(true);
       expect(apisRes.reply).toContain('LIVE API CATALOG');
 
-      const pendingRes = await TelegramBotService.processUpdate({
-        callback_query: { id: 'cb_4', from: { id: 999000111 }, message: { chat: { id: 999000111 } }, data: 'admin:pending' },
+      const customPromptRes = await TelegramBotService.processUpdate({
+        callback_query: { id: 'cb_4', from: { id: 5551234 }, message: { chat: { id: 5551234 } }, data: 'buy:custom' },
       });
-      expect(pendingRes.handled).toBe(true);
-      expect(pendingRes.reply).toContain(cbOrdId);
+      expect(customPromptRes.handled).toBe(true);
+      expect(customPromptRes.reply).toContain('ENTER CUSTOM AMOUNT');
 
-      const cbApproveRes = await TelegramBotService.processUpdate({
-        callback_query: { id: 'cb_5', from: { id: 999000111 }, message: { chat: { id: 999000111 } }, data: `approve_order:${cbOrdId}` },
+      const customAmtRes = await TelegramBotService.processUpdate({
+        message: { chat: { id: 5551234 }, from: { username: 'addon_v2_client' }, text: '250' },
       });
-      expect(cbApproveRes.handled).toBe(true);
-      expect(cbApproveRes.reply).toContain('marked PAID');
-      expect(cbApproveRes.reply).toContain('100');
+      expect(customAmtRes.handled).toBe(true);
+      expect(customAmtRes.reply).toContain('250');
+      expect(customAmtRes.reply).toContain('Tokens You Receive');
     } finally {
       sendSpy.mockRestore();
       ansSpy.mockRestore();

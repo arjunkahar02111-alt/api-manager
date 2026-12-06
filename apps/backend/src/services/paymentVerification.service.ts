@@ -385,6 +385,38 @@ export class PaymentVerificationService {
         }
       }
 
+      // 2a-qr. Check Razorpay Dynamic UPI QR payments if razorpayQrId is present
+      if (order.razorpayQrId) {
+        try {
+          const resp = await request(`https://api.razorpay.com/v1/payments/qr_codes/${order.razorpayQrId}/payments`, {
+            method: 'GET',
+            headers,
+          });
+          if (resp.statusCode === 200) {
+            const list = (await resp.body.json()) as any;
+            const items: any[] = Array.isArray(list?.items) ? list.items : [];
+            const captured = items.find((p) => p.status === 'captured' || p.status === 'authorized');
+            if (captured) {
+              const paidInr = Number(captured.amount || 0) / 100;
+              const rrn = captured?.acquirer_data?.rrn || captured?.acquirer_data?.upi_transaction_id;
+              if (paidInr + 0.01 >= order.amount) {
+                await this.assertReferenceNotConsumed(captured.id, orderId);
+                if (rrn) await this.assertReferenceNotConsumed(rrn, orderId);
+                return this.confirmVerifiedOrder({
+                  orderId,
+                  source: 'razorpay_qr',
+                  providerPaymentId: captured.id,
+                  utr: rrn,
+                  overrideAmount: paidInr > order.amount ? paidInr : undefined,
+                });
+              }
+            }
+          }
+        } catch (err: any) {
+          console.warn(`[Verify] Razorpay QR check skipped for ${orderId}:`, err.message);
+        }
+      }
+
       // 2a. Check linked Payment Link ID if present
       if (order.razorpayPaymentLinkId) {
         try {
@@ -594,6 +626,7 @@ export class PaymentVerificationService {
           createdAt: { $gte: twoHoursAgo },
           $or: [
             { razorpayOrderId: { $exists: true, $ne: null } },
+            { razorpayQrId: { $exists: true, $ne: null } },
             { razorpayPaymentLinkId: { $exists: true, $ne: null } },
             { cashfreeOrderId: { $exists: true, $ne: null } },
             { 'metadata.utr': { $exists: true, $ne: null } },

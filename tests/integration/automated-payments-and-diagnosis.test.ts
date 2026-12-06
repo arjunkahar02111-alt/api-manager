@@ -238,4 +238,45 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
     expect(custAfter?.walletBalance).toBe(400);
     expect((custAfter as any)?.credits).toBe(400);
   });
+
+  it('5. should apply Admin customized Token Conversion Formula (₹2 = 1 Token) automatically on orders & webhooks', async () => {
+    const setFormulaRes = await request(app)
+      .put('/api/v1/admin/system/token-formula')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ inrPerToken: 2, minPaymentInr: 20, bonusPercent: 0 });
+    expect(setFormulaRes.status).toBe(200);
+    expect(setFormulaRes.body.data.inrPerToken).toBe(2);
+
+    const cfgRes = await request(app).get('/api/v1/pay/config');
+    expect(cfgRes.status).toBe(200);
+    expect(cfgRes.body.data.tokenFormula.inrPerToken).toBe(2);
+
+    // ₹100 order with ₹2/token formula -> 50 Tokens estimated & delivered automatically
+    const ordRes = await request(app)
+      .post('/api/v1/pay/orders')
+      .send({ username: 'formula_user', amount: 100 });
+    expect(ordRes.status).toBe(201);
+    expect(ordRes.body.data.estimatedCredits).toBe(50);
+
+    const whPayload = {
+      orderId: ordRes.body.data.orderId,
+      amount: 100,
+      paymentId: 'pay_formula_50',
+      utr: '434055667788',
+    };
+    const whSig = crypto
+      .createHmac('sha256', 'karvion_payment_webhook_secret')
+      .update(JSON.stringify(whPayload))
+      .digest('hex');
+
+    const whRes = await request(app)
+      .post('/api/v1/webhooks/payments/generic')
+      .set('x-karvion-signature', whSig)
+      .send(whPayload);
+    expect(whRes.status).toBe(200);
+    expect(whRes.body.data.creditsGranted).toBe(50);
+
+    const cust = await Customer.findOne({ username: 'formula_user' }).lean();
+    expect((cust as any)?.credits).toBe(50);
+  });
 });
