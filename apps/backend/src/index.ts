@@ -24,7 +24,9 @@ async function bootstrap() {
     console.log(`[Bootstrap] Connecting to Redis: ${config.redis.host}:${config.redis.port}...`);
     let redis = getRedisClient();
     try {
-      await redis.connect();
+      if (process.env.REDIS_MOCK !== 'true' && redis.status === 'wait') {
+        await redis.connect();
+      }
       await redis.ping();
       console.log('[Bootstrap] Redis connected successfully.');
     } catch (err: any) {

@@ -201,10 +201,11 @@ async function seedDatabase(mongoUri: string) {
 }
 
 function startProcess(name: string, cmd: string, args: string[], cwd: string, env: Record<string, string>) {
-  const child = spawn(cmd, args, {
+  const command = [cmd, ...args].join(' ');
+  const child = spawn(command, {
     cwd,
     env: { ...process.env, ...env },
-    stdio: 'inherit',
+    stdio: ['ignore', 'inherit', 'inherit'],
     shell: true,
   });
 
@@ -223,6 +224,46 @@ function startProcess(name: string, cmd: string, args: string[], cwd: string, en
   return child;
 }
 
+async function canConnectMongo(uri: string, timeoutMs = 3000): Promise<boolean> {
+  try {
+    await mongoose.connect(uri, { serverSelectionTimeoutMS: timeoutMs });
+    await mongoose.disconnect();
+    return true;
+  } catch {
+    try {
+      await mongoose.disconnect();
+    } catch {}
+    return false;
+  }
+}
+
+async function startEmbeddedMongo(): Promise<string> {
+  try {
+    const fixedServer = await MongoMemoryServer.create({
+      instance: {
+        port: 27017,
+        dbName: 'arjun_api_manager',
+      },
+    });
+    const fixedUri = fixedServer.getUri('arjun_api_manager');
+    if (await canConnectMongo(fixedUri, 3000)) {
+      mongoServer = fixedServer;
+      return fixedUri;
+    }
+    await fixedServer.stop();
+  } catch {
+    // Fall back to an ephemeral port below
+  }
+
+  console.log('[DevRunner] Port 27017 unreachable/unavailable; falling back to dynamic embedded MongoDB port...');
+  mongoServer = await MongoMemoryServer.create({
+    instance: {
+      dbName: 'arjun_api_manager',
+    },
+  });
+  return mongoServer.getUri('arjun_api_manager');
+}
+
 async function main() {
   console.log('\n========================================================================');
   console.log('       ARJUN API MANAGER — PRODUCTION-GRADE SAAS PLATFORM');
@@ -236,13 +277,7 @@ async function main() {
     console.log('[DevRunner] Detected existing MongoDB on 127.0.0.1:27017');
   } else {
     console.log('[DevRunner] Starting Embedded MongoDB Server (v8.2.6)...');
-    mongoServer = await MongoMemoryServer.create({
-      instance: {
-        port: 27017,
-        dbName: 'arjun_api_manager',
-      },
-    });
-    mongoUri = mongoServer.getUri();
+    mongoUri = await startEmbeddedMongo();
     console.log(`[DevRunner] Embedded MongoDB active at: ${mongoUri}`);
   }
 
@@ -270,15 +305,15 @@ async function main() {
 
   // 1. Start Backend on port 3000
   console.log('[DevRunner] Starting Management Backend on port 3000...');
-  startProcess('Backend', 'npx', ['tsx', 'watch', 'src/index.ts'], backendDir, sharedEnv);
+  startProcess('Backend', 'pnpm', ['exec', 'tsx', 'watch', 'src/index.ts'], backendDir, sharedEnv);
 
   // 2. Start Gateway on port 3001
   console.log('[DevRunner] Starting API Gateway Proxy on port 3001...');
-  startProcess('Gateway', 'npx', ['tsx', 'watch', 'src/index.ts'], gatewayDir, sharedEnv);
+  startProcess('Gateway', 'pnpm', ['exec', 'tsx', 'watch', 'src/index.ts'], gatewayDir, sharedEnv);
 
   // 3. Start Worker
   console.log('[DevRunner] Starting Background Worker Service...');
-  startProcess('Worker', 'npx', ['tsx', 'watch', 'src/index.ts'], workerDir, sharedEnv);
+  startProcess('Worker', 'pnpm', ['exec', 'tsx', 'watch', 'src/index.ts'], workerDir, sharedEnv);
 
   // 4. Start Frontend on port 8080
   console.log('[DevRunner] Starting Frontend Developer Dashboard on port 8080...');
