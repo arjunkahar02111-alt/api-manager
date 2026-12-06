@@ -671,30 +671,30 @@ export class TelegramBotService {
 
     const tokenCalc = await SettingsService.calculateTokensForAmount(amt, costPerHit);
     const checkoutUrl = `https://api.karviontechnologies.in/pay/${order.orderId}`;
-    const qrPayload = order.qrCodeData || order.upiUri || order.paymentLinkUrl || checkoutUrl;
+    const hasDirectQr = Boolean(order.upiUri || order.razorpayQrId || order.razorpayQrImageUrl);
+    const singlePaymentLink = order.paymentLinkUrl || checkoutUrl;
+    const qrPayload = order.upiUri || order.qrCodeData || singlePaymentLink;
 
     const lines = [
-      '💳 <b>AUTOMATED PAYMENT &amp; QR READY</b> ⚡',
+      hasDirectQr ? '💳 <b>SCAN QR TO PAY (AUTO-CONFIRM)</b> ⚡' : '💳 <b>ONE-LINK AUTOMATED CHECKOUT</b> ⚡',
       '━━━━━━━━━━━━━━━━━━━━━━',
       `🧾 Order ID: <code>${order.orderId}</code>`,
       apiDoc ? `🔌 API: <b>${apiDoc.name}</b>` : '',
       useSeparateKey ? '🔑 Mode: <b>Separate New API Key</b>' : `👤 Account: <b>${selectedCust?.username}</b>`,
       `💰 Amount: <b>${order.currency} ${order.amount}</b>`,
       `🪙 Tokens You Receive: <b>+${tokenCalc.tokens} API Tokens</b> (₹${tokenCalc.effectiveRateInr}/token)`,
-      order.paymentLinkUrl ? `🔗 Instant Checkout: ${order.paymentLinkUrl}` : '',
-      `🌐 Web QR &amp; Live Status: ${checkoutUrl}`,
+      !hasDirectQr ? `🔗 Pay Here: ${singlePaymentLink}` : '',
       '',
-      '🤖 <b>100% Automated:</b> Scan QR or pay via link. No admin approval needed — tokens &amp; key unlock automatically as soon as payment settles.',
+      '🤖 <b>Instant Auto-Verify:</b> Complete payment — tokens &amp; key unlock automatically within seconds (zero admin approval).',
     ].filter(Boolean);
 
     const text = lines.join('\n');
     const inlineRows: any[][] = [];
-    if (order.paymentLinkUrl) {
-      inlineRows.push([{ text: `💸 Pay ${order.currency} ${order.amount} Now`, url: order.paymentLinkUrl }]);
+    if (!hasDirectQr) {
+      inlineRows.push([{ text: `💸 Pay ${order.currency} ${order.amount} Now`, url: singlePaymentLink }]);
     }
-    inlineRows.push([{ text: '🌐 Open Web QR & Live Auto-Status', url: checkoutUrl }]);
     inlineRows.push([
-      { text: '🔄 Check Automated Settlement', callback_data: `verify_order:${order.orderId}` },
+      { text: '🔄 Check Settlement', callback_data: `verify_order:${order.orderId}` },
       { text: '📊 My APIs & Keys', callback_data: 'menu:status' },
     ]);
     const markup = { inline_keyboard: inlineRows };
@@ -702,9 +702,22 @@ export class TelegramBotService {
     // Clear one-shot checkout selection after creating order cleanly
     await this.clearCheckoutContext(chatId);
 
-    // Send scannable QR photo directly in Telegram chat; fall back to text message if sendPhoto fails
-    const photoSent = await this.sendQrPhoto(chatId, qrPayload, text, markup);
-    if (!photoSent) {
+    // Send ONLY 1 QR photo (when QR is active) OR ONLY 1 link message (when link-only fallback is active)
+    if (hasDirectQr) {
+      const photoSent = await this.sendQrPhoto(chatId, qrPayload, text, markup);
+      if (!photoSent) {
+        const fallbackText = [
+          ...lines,
+          `🔗 Pay Here: ${singlePaymentLink}`,
+        ].join('\n');
+        await this.sendMessage(chatId, fallbackText, {
+          inline_keyboard: [
+            [{ text: `💸 Pay ${order.currency} ${order.amount} Now`, url: singlePaymentLink }],
+            ...inlineRows,
+          ],
+        });
+      }
+    } else {
       await this.sendMessage(chatId, text, markup);
     }
 

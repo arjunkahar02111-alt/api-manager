@@ -7,13 +7,57 @@ export interface ImapUnreadMessage {
   bodyText: string;
 }
 
-function stripHtmlAndDecode(raw: string): string {
+const IMAP_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatImapSinceDate(daysAgo = 2): string {
+  const d = new Date(Date.now() - daysAgo * 86400000);
+  const day = d.getUTCDate();
+  const mon = IMAP_MONTHS[d.getUTCMonth()];
+  const year = d.getUTCFullYear();
+  return `${day}-${mon}-${year}`;
+}
+
+/**
+ * Decodes Quoted-Printable sequences preserving multi-byte UTF-8 characters (e.g. =E2=82=B9 -> ₹).
+ */
+export function decodeQuotedPrintableUtf8(input: string): string {
+  if (!input) return '';
+  const withoutSoftBreaks = input.replace(/=\r?\n/g, '');
+  const bytes: number[] = [];
+  for (let i = 0; i < withoutSoftBreaks.length; i++) {
+    const ch = withoutSoftBreaks[i];
+    if (ch === '=' && i + 2 < withoutSoftBreaks.length && /^[0-9A-Fa-f]{2}$/.test(withoutSoftBreaks.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(withoutSoftBreaks.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else {
+      const encoded = Buffer.from(ch, 'utf8');
+      for (const b of encoded) bytes.push(b);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * Extracts readable text from raw MIME email (handles Quoted-Printable UTF-8, Base64 parts, and HTML).
+ */
+export function extractEmailReadableText(raw: string): string {
   if (!raw) return '';
-  // Decode quoted-printable soft line breaks and common hex bytes
-  const qpDecoded = raw
-    .replace(/=\r?\n/g, '')
-    .replace(/=([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-  return qpDecoded
+
+  // Decode any base64 MIME sections embedded in multipart emails
+  let expanded = raw.replace(
+    /Content-Transfer-Encoding:\s*base64[\r\n]+(?:Content-[^\r\n]+[\r\n]+)*[\r\n]+([A-Za-z0-9+/=\r\n]{24,})/gi,
+    (_, b64Chunk) => {
+      try {
+        return `\n${Buffer.from(b64Chunk.replace(/\s+/g, ''), 'base64').toString('utf8')}\n`;
+      } catch {
+        return '';
+      }
+    }
+  );
+
+  expanded = decodeQuotedPrintableUtf8(expanded);
+
+  return expanded
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
@@ -104,7 +148,6 @@ export class ImapAlertReaderService {
       s.once('error', reject);
     });
 
-    // Wait for initial server greeting (* OK ...)
     await new Promise<void>((resolve, reject) => {
       let greet = '';
       const t = setTimeout(() => reject(new Error('IMAP greeting timeout')), 8000);
@@ -147,14 +190,15 @@ export class ImapAlertReaderService {
     try {
       socket = await this.connectAndLogin(opts);
       await this.sendImapCommand(socket, 'A2', 'SELECT INBOX');
-      const searchResp = await this.sendImapCommand(socket, 'A3', 'UID SEARCH UNSEEN');
+      const sinceStr = formatImapSinceDate(2);
+      const searchResp = await this.sendImapCommand(socket, 'A3', `UID SEARCH SINCE ${sinceStr}`);
       const uidLine = searchResp.split(/\r?\n/).find((l) => l.startsWith('* SEARCH')) || '';
       const uids = uidLine.replace('* SEARCH', '').trim().split(/\s+/).filter(Boolean);
       await this.sendImapCommand(socket, 'A4', 'LOGOUT').catch(() => {});
       return {
         ok: true,
         unreadCount: uids.length,
-        message: `Connected to ${opts.host} (${opts.user}). Found ${uids.length} unread inbox email(s).`,
+        message: `Connected to ${opts.host} (${opts.user}). Found ${uids.length} recent email(s) from last 48h.`,
       };
     } finally {
       if (socket && !socket.destroyed) socket.destroy();
@@ -168,13 +212,15 @@ export class ImapAlertReaderService {
       user: string;
       password: string;
     },
-    limit = 15
+    limit = 25
   ): Promise<ImapUnreadMessage[]> {
     let socket: tls.TLSSocket | null = null;
     try {
       socket = await this.connectAndLogin(opts);
       await this.sendImapCommand(socket, 'A2', 'SELECT INBOX');
-      const searchResp = await this.sendImapCommand(socket, 'A3', 'UID SEARCH UNSEEN');
+      // Search recent 48h messages (both SEEN and UNSEEN) so reading inbox on phone never prevents auto-match
+      const sinceStr = formatImapSinceDate(2);
+      const searchResp = await this.sendImapCommand(socket, 'A3', `UID SEARCH SINCE ${sinceStr}`);
       const uidLine = searchResp.split(/\r?\n/).find((l) => l.startsWith('* SEARCH')) || '';
       const allUids = uidLine.replace('* SEARCH', '').trim().split(/\s+/).filter(Boolean);
       const targetUids = allUids.slice(-limit);
@@ -197,9 +243,9 @@ export class ImapAlertReaderService {
               : rawFetch;
           results.push({
             uid,
-            subject: subjectMatch ? subjectMatch[1].trim() : '',
+            subject: subjectMatch ? decodeQuotedPrintableUtf8(subjectMatch[1].trim()) : '',
             from: fromMatch ? fromMatch[1].trim() : '',
-            bodyText: stripHtmlAndDecode(`${subjectMatch?.[1] || ''} ${bodySlice}`).slice(0, 4000),
+            bodyText: extractEmailReadableText(`${subjectMatch?.[1] || ''} ${bodySlice}`).slice(0, 6000),
           });
         } catch {
           // Skip malformed message

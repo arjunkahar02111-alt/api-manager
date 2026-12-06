@@ -16,6 +16,7 @@ import { app } from '../../apps/backend/src/app.js';
 import { AuthService } from '../../apps/backend/src/services/auth.service.js';
 import { SettingsService } from '../../apps/backend/src/services/settings.service.js';
 import { PaymentVerificationService } from '../../apps/backend/src/services/paymentVerification.service.js';
+import { extractEmailReadableText } from '../../apps/backend/src/services/imapAlertReader.service.js';
 import { PaymentOrder, Customer } from '../../apps/backend/src/database/models/index.js';
 import { UniversalRequestAnalyzer } from '@arjun/shared';
 import { ValidateApiInputSchema, PublishImportedApiSchema } from '@arjun/schemas';
@@ -358,5 +359,47 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
     expect(intCheck.status).toBe(200);
     expect(intCheck.body.data.imapAlert.configured).toBe(true);
     expect(intCheck.body.data.razorpay.upiVpa).toBe('arjun@okaxis');
+  });
+
+  it('8. Real Razorpay.me Quoted-Printable UTF-8 email (=E2=82=B9 1<span>.00</span>) should decode and auto-credit multiple sequential orders', async () => {
+    const rawRzpMime = [
+      '<div><span>=E2=82=B9 1</span><span>.00</span> Payment Successful</div>',
+      '<div>Payment Id pay_RealTestRzp111 Amount =E2=82=B9 1<span>.00</span></div>',
+    ].join('\n');
+    const cleanEmailText = extractEmailReadableText(rawRzpMime);
+    expect(cleanEmailText).toContain('₹ 1 .00');
+
+    const parsed = PaymentVerificationService.parseBankSms(cleanEmailText);
+    expect(parsed.amount).toBe(1);
+    expect(parsed.utr).toBe('pay_RealTestRzp111');
+
+    // Create 2 sequential ₹1 pending orders (reproducing user paying twice without clearing earlier pending order)
+    const ordA = await request(app).post('/api/v1/pay/orders').send({ username: 'double_pay_user', amount: 1 });
+    const ordB = await request(app).post('/api/v1/pay/orders').send({ username: 'double_pay_user', amount: 1 });
+    expect(ordA.status).toBe(201);
+    expect(ordB.status).toBe(201);
+
+    const ev1 = await PaymentVerificationService.ingestBankCreditEvent({
+      utr: 'pay_RealTestRzp111',
+      amount: 1,
+      source: 'email_imap_auto',
+      rawText: cleanEmailText,
+    });
+    expect(ev1.matched).toBe(true);
+
+    const ev2 = await PaymentVerificationService.ingestBankCreditEvent({
+      utr: 'pay_RealTestRzp222',
+      amount: 1,
+      source: 'email_imap_auto',
+      rawText: '₹ 1.00 Payment Successful Payment Id pay_RealTestRzp222',
+    });
+    expect(ev2.matched).toBe(true);
+
+    const [stA, stB] = await Promise.all([
+      request(app).get(`/api/v1/pay/orders/${ordA.body.data.orderId}`),
+      request(app).get(`/api/v1/pay/orders/${ordB.body.data.orderId}`),
+    ]);
+    expect(stA.body.data.status).toBe('paid');
+    expect(stB.body.data.status).toBe('paid');
   });
 });

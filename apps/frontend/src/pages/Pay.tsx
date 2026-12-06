@@ -125,7 +125,7 @@ export const PublicPayPage: React.FC = () => {
 
     const interval = setInterval(() => {
       loadOrder(currentId, true);
-    }, 3000);
+    }, 2000);
 
     return () => {
       clearInterval(interval);
@@ -513,55 +513,55 @@ export const PublicPayPage: React.FC = () => {
                 </div>
               </div>
 
+              {/* Enforce ONLY ONE payment method: either 1 scannable QR OR 1 single payment link */}
               {order.razorpayQrImageUrl ? (
-                <div className="bg-white p-2 w-fit mx-auto border-4 border-[#A020F0]">
-                  <img src={order.razorpayQrImageUrl} alt="Razorpay UPI QR" className="w-56 h-56 object-contain" />
+                <div className="space-y-2 text-center">
+                  <div className="bg-white p-2 w-fit mx-auto border-4 border-[#A020F0]">
+                    <img src={order.razorpayQrImageUrl} alt="Razorpay UPI QR" className="w-56 h-56 object-contain" />
+                  </div>
+                  <div className="text-[11px] text-[#A39BAD]">
+                    Scan this single QR with GPay, PhonePe, Paytm, or any UPI app.
+                  </div>
                 </div>
-              ) : qrSvg ? (
-                <div className="bg-white p-3 w-fit mx-auto border-4 border-[#A020F0]" dangerouslySetInnerHTML={{ __html: qrSvg }} />
-              ) : null}
-
-              <div className="space-y-2.5 text-xs">
-                {order.razorpayOrderId && order.razorpayKeyId && (
-                  <button
-                    type="button"
-                    disabled={openingCheckout || verifying}
-                    onClick={() => launchRazorpayCheckout(order)}
-                    className="w-full py-3 bg-[#A020F0] hover:bg-[#7B2FFF] disabled:opacity-50 text-white font-bold uppercase flex items-center justify-center gap-2"
-                  >
-                    <Zap className="w-4 h-4" />
-                    {openingCheckout ? 'Opening Razorpay Checkout...' : `Pay ${order.currency} ${order.amount} & Auto-Confirm Instantly`}
-                  </button>
-                )}
-
-                {order.upiUri && (
-                  <a
-                    href={order.upiUri}
-                    className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold uppercase flex items-center justify-center gap-2"
-                  >
-                    <Smartphone className="w-4 h-4" /> Pay via GPay / PhonePe / Paytm UPI
-                  </a>
-                )}
-
-                {(order.paymentLinkUrl || !order.razorpayOrderId) && (
-                  <a
-                    href={order.paymentLinkUrl || config?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar'}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="w-full py-2.5 bg-[#1B1230] border border-[#A020F0]/60 hover:bg-[#A020F0] text-white font-bold uppercase flex items-center justify-center gap-2"
-                  >
-                    <ExternalLink className="w-4 h-4" />
-                    {order.provider === 'cashfree'
-                      ? `Open Cashfree Checkout (${order.currency} ${order.amount})`
-                      : `Open Payment Link (${order.currency} ${order.amount})`}
-                  </a>
-                )}
-              </div>
+              ) : order.upiUri && qrSvg ? (
+                <div className="space-y-2 text-center">
+                  <div className="bg-white p-3 w-fit mx-auto border-4 border-[#A020F0]" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+                  <div className="text-[11px] text-[#A39BAD]">
+                    Scan this single UPI QR with GPay, PhonePe, Paytm, or any UPI app.
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  {order.razorpayOrderId && order.razorpayKeyId ? (
+                    <button
+                      type="button"
+                      disabled={openingCheckout || verifying}
+                      onClick={() => launchRazorpayCheckout(order)}
+                      className="w-full py-3 bg-[#A020F0] hover:bg-[#7B2FFF] disabled:opacity-50 text-white font-bold uppercase flex items-center justify-center gap-2"
+                    >
+                      <Zap className="w-4 h-4" />
+                      {openingCheckout ? 'Opening Razorpay Checkout...' : `Pay ${order.currency} ${order.amount} & Auto-Confirm Instantly`}
+                    </button>
+                  ) : (
+                    <a
+                      href={order.paymentLinkUrl || config?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar'}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full py-3 bg-[#A020F0] hover:bg-[#7B2FFF] text-white font-bold uppercase flex items-center justify-center gap-2"
+                    >
+                      <ExternalLink className="w-4 h-4" />
+                      {order.provider === 'cashfree'
+                        ? `Pay ${order.currency} ${order.amount} via Cashfree`
+                        : `Pay ${order.currency} ${order.amount} Now`}
+                    </a>
+                  )}
+                </div>
+              )}
 
               <div className="bg-[#050508] border border-[#2A1A4A] p-3 text-[11px] text-[#A39BAD] flex items-center justify-between">
                 <span className="flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                  100% Automated Confirmation Active — listening every 3s...
+                  100% Automated Confirmation Active — verifying every 2s...
                 </span>
                 <button
                   type="button"

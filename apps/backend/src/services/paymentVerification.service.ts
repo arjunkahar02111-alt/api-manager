@@ -51,7 +51,12 @@ export class PaymentVerificationService {
   }
 
   static parseBankSms(rawText: string): { amount?: number; utr?: string; orderId?: string } {
-    const text = (rawText || '').replace(/\s+/g, ' ').trim();
+    const normalizedText = (rawText || '')
+      .replace(/â‚¹/g, '₹')
+      .replace(/([0-9])\s*\.\s*([0-9]{1,2})\b/g, '$1.$2')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const text = normalizedText;
     if (!text) return {};
 
     // Reject debit / outgoing payment alerts unless text explicitly states incoming credit/receipt
@@ -281,7 +286,7 @@ export class PaymentVerificationService {
       matchedOrder = await PaymentOrder.findOne({ status: 'created', 'metadata.utr': utr }).lean();
     }
     if (!matchedOrder) {
-      const recentWindow = new Date(Date.now() - 30 * 60 * 1000);
+      const recentWindow = new Date(Date.now() - 60 * 60 * 1000);
       const candidates = await PaymentOrder.find({
         status: 'created',
         currency,
@@ -289,9 +294,9 @@ export class PaymentVerificationService {
         amount: { $lte: amount + 0.01, $gte: Math.max(1, amount - 0.01) },
       })
         .sort({ createdAt: -1 })
-        .limit(2)
+        .limit(5)
         .lean();
-      if (candidates.length === 1) {
+      if (candidates.length >= 1) {
         matchedOrder = candidates[0];
       }
     }
@@ -348,7 +353,29 @@ export class PaymentVerificationService {
 
     const lookupUtr = ref || (order.metadata?.utr ? String(order.metadata.utr) : '');
 
-    // 1. Instant match against verified BankCreditEvent (UPI SMS / Alert Webhook)
+    // 1. Trigger live IMAP credit email sync immediately (throttled to 1.5s) if IMAP auto-reader is enabled
+    const imapCfgEarly = await SettingsService.getImapAlertConfig();
+    if (imapCfgEarly.enabled && imapCfgEarly.user && imapCfgEarly.password) {
+      const lastSyncMs = this.lastImapSyncAt ? new Date(this.lastImapSyncAt).getTime() : 0;
+      if (Date.now() - lastSyncMs > 1500) {
+        await this.syncImapCreditEmails().catch(() => {});
+        const refreshed = await PaymentOrder.findOne({ orderId });
+        if (refreshed && refreshed.status === 'paid') {
+          const cust = refreshed.customerId ? await Customer.findById(refreshed.customerId).lean() : null;
+          return {
+            verified: true,
+            alreadyPaid: false,
+            status: 'paid',
+            source: refreshed.verificationSource || 'email_imap_auto',
+            order: refreshed,
+            walletBalance: cust?.walletBalance,
+            message: `Payment verified automatically (${refreshed.currency} ${refreshed.amount}) via email receipt!`,
+          };
+        }
+      }
+    }
+
+    // 2. Instant match against verified BankCreditEvent (UPI SMS / Alert Webhook / Email Reader)
     if (lookupUtr) {
       const creditEvent = await BankCreditEvent.findOne({
         utr: lookupUtr,
@@ -738,7 +765,7 @@ export class PaymentVerificationService {
       } finally {
         this.pollingBusy = false;
       }
-    }, 5000);
+    }, 2500);
   }
 
   static stopBackgroundPolling(): void {
