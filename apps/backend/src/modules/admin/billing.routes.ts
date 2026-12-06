@@ -4,7 +4,7 @@ import { BillingService } from '../../services/billing.service.js';
 import { TelegramBotService } from '../../services/telegramBot.service.js';
 import { WalletAdjustmentSchema, CreatePaymentOrderSchema } from '@arjun/schemas';
 import { sendSuccess, ForbiddenError } from '@arjun/shared';
-import { Customer } from '../../database/models/index.js';
+import { Customer, BankCreditEvent } from '../../database/models/index.js';
 
 const router = Router();
 
@@ -58,6 +58,15 @@ router.get('/orders', requireSuperAdmin, async (_req, res, next) => {
   try {
     const orders = await BillingService.listOrders();
     return sendSuccess(res, orders);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/bank-events', requireSuperAdmin, async (_req, res, next) => {
+  try {
+    const events = await BankCreditEvent.find().sort({ createdAt: -1 }).limit(30).lean();
+    return sendSuccess(res, events);
   } catch (err) {
     next(err);
   }

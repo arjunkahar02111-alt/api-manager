@@ -94,6 +94,31 @@ export class SettingsService {
     };
   }
 
+  static async getImapAlertConfig(): Promise<{
+    enabled: boolean;
+    host: string;
+    port: number;
+    user: string;
+    password: string;
+  }> {
+    const [enabledRaw, host, portRaw, user, password] = await Promise.all([
+      this.getSecret('imap_alert_enabled'),
+      this.getSecret('imap_alert_host'),
+      this.getSecret('imap_alert_port'),
+      this.getSecret('imap_alert_user'),
+      this.getSecret('imap_alert_password'),
+    ]);
+
+    const port = Number(portRaw || process.env.IMAP_ALERT_PORT || 993);
+    return {
+      enabled: enabledRaw !== null ? enabledRaw === 'true' : process.env.IMAP_ALERT_ENABLED === 'true',
+      host: host || process.env.IMAP_ALERT_HOST || 'imap.gmail.com',
+      port: Number.isFinite(port) && port > 0 ? port : 993,
+      user: user || process.env.IMAP_ALERT_USER || '',
+      password: password || process.env.IMAP_ALERT_PASSWORD || '',
+    };
+  }
+
   static async getTokenFormula(): Promise<{
     inrPerToken: number;
     minPaymentInr: number;

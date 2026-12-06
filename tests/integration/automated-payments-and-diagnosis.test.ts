@@ -15,6 +15,7 @@ vi.mock('ioredis', () => {
 import { app } from '../../apps/backend/src/app.js';
 import { AuthService } from '../../apps/backend/src/services/auth.service.js';
 import { SettingsService } from '../../apps/backend/src/services/settings.service.js';
+import { PaymentVerificationService } from '../../apps/backend/src/services/paymentVerification.service.js';
 import { PaymentOrder, Customer } from '../../apps/backend/src/database/models/index.js';
 import { UniversalRequestAnalyzer } from '@arjun/shared';
 import { ValidateApiInputSchema, PublishImportedApiSchema } from '@arjun/schemas';
@@ -299,5 +300,63 @@ describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite'
     expect(delCredRes.status).toBe(200);
     expect(delCredRes.body.data.credits).toBe(0);
     expect(delCredRes.body.data.customer.walletBalance).toBe(0);
+  });
+
+  it('7. No-KYC UPI Alert parser, webhook secret generator, and IMAP settings should work without Razorpay API keys', async () => {
+    // 7a. Parser handles bank credit SMS, Razorpay.me email receipt, and rejects outgoing debits
+    const creditSms = PaymentVerificationService.parseBankSms(
+      'Rs. 50.00 credited to A/c XX9876 on 06-12-26 via UPI Ref No 634011223344.'
+    );
+    expect(creditSms.amount).toBe(50);
+    expect(creditSms.utr).toBe('634011223344');
+
+    const rzpEmail = PaymentVerificationService.parseBankSms(
+      'Payment received for ₹100.00 via razorpay.me/@arjunkahar Payment ID: pay_NoKycEmail9988'
+    );
+    expect(rzpEmail.amount).toBe(100);
+    expect(rzpEmail.utr).toBe('pay_NoKycEmail9988');
+
+    const debitSms = PaymentVerificationService.parseBankSms(
+      'INR 200.00 debited from your A/c XXXX1234 via UPI Ref No 634099887766 to Zomato'
+    );
+    expect(debitSms.amount).toBeUndefined();
+    expect(debitSms.utr).toBeUndefined();
+
+    // 7b. Admin generate-secret & simulator endpoints + IMAP alert persistence
+    const genRes = await request(app)
+      .post('/api/v1/admin/system/integrations/upi-alert/generate-secret')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(genRes.status).toBe(200);
+    expect(genRes.body.data.secret).toMatch(/^kv_upi_/);
+
+    const simRes = await request(app)
+      .post('/api/v1/admin/system/integrations/upi-alert/test')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ rawText: 'INR 10.00 credited via UPI Ref No 712345678901', record: true });
+    expect(simRes.status).toBe(200);
+    expect(simRes.body.data.parsed.amount).toBe(10);
+    expect(simRes.body.data.parsed.utr).toBe('712345678901');
+
+    const eventsRes = await request(app)
+      .get('/api/v1/admin/billing/bank-events')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(eventsRes.status).toBe(200);
+    expect(eventsRes.body.data.some((e: any) => e.utr === '712345678901')).toBe(true);
+
+    const saveImapRes = await request(app)
+      .put('/api/v1/admin/system/integrations')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        razorpay: { upiVpa: 'arjun@okaxis', upiPayeeName: 'Karvion Tech' },
+        imapAlert: { enabled: true, host: 'imap.gmail.com', port: 993, user: 'alerts@karviontechnologies.in', password: 'app_password_123' },
+      });
+    expect(saveImapRes.status).toBe(200);
+
+    const intCheck = await request(app)
+      .get('/api/v1/admin/system/integrations')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(intCheck.status).toBe(200);
+    expect(intCheck.body.data.imapAlert.configured).toBe(true);
+    expect(intCheck.body.data.razorpay.upiVpa).toBe('arjun@okaxis');
   });
 });

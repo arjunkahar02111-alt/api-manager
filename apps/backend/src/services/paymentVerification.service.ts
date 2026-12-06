@@ -6,6 +6,8 @@ import { BillingService } from './billing.service.js';
 import { SettingsService } from './settings.service.js';
 import { SocketService } from './socket.service.js';
 import { TelegramBotService } from './telegramBot.service.js';
+import { ImapAlertReaderService } from './imapAlertReader.service.js';
+import { getRedisClient } from './redis.service.js';
 
 export interface InstantVerifyResult {
   verified: boolean;
@@ -23,6 +25,16 @@ export interface InstantVerifyResult {
 export class PaymentVerificationService {
   private static pollTimer: NodeJS.Timeout | null = null;
   private static pollingBusy = false;
+  private static seenImapUids = new Set<string>();
+  private static lastImapSyncAt: string | null = null;
+  private static lastImapSyncStatus = 'Not synced yet';
+
+  static getImapStatus() {
+    return {
+      lastSyncAt: this.lastImapSyncAt,
+      lastStatus: this.lastImapSyncStatus,
+    };
+  }
 
   static normalizeReference(raw?: string): string {
     return (raw || '').trim().replace(/\s+/g, '');
@@ -39,7 +51,16 @@ export class PaymentVerificationService {
   }
 
   static parseBankSms(rawText: string): { amount?: number; utr?: string; orderId?: string } {
-    const text = rawText || '';
+    const text = (rawText || '').replace(/\s+/g, ' ').trim();
+    if (!text) return {};
+
+    // Reject debit / outgoing payment alerts unless text explicitly states incoming credit/receipt
+    const hasDebitKeyword = /\b(debited|spent|withdrawn|paid\s+to|sent\s+(?:rs|inr|₹)|transferred\s+from)\b/i.test(text);
+    const hasCreditKeyword = /\b(credited|received|payment\s+received|deposited|has\s+paid|paid\s+you)\b/i.test(text);
+    if (hasDebitKeyword && !hasCreditKeyword) {
+      return {};
+    }
+
     const amtMatch = text.match(/(?:INR|Rs\.?|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
     const amount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : undefined;
 
@@ -47,7 +68,9 @@ export class PaymentVerificationService {
       /(?:UTR|RRN|UPI\s*Ref(?:\s*No)?|Ref(?:\s*No)?|IMPS|UPI)\s*[:\/#-]*\s*([0-9]{12})\b/i
     );
     const any12Match = text.match(/\b([0-9]{12})\b/);
-    const utr = labeledUtrMatch?.[1] || any12Match?.[1];
+    const rzpPayIdMatch = text.match(/\b(pay_[A-Za-z0-9]{10,24})\b/);
+    const alphaRefMatch = text.match(/(?:Ref(?:\s*No)?|Txn\s*Id|Transaction\s*Id)\s*[:\/#-]*\s*([A-Za-z0-9_-]{10,24})\b/i);
+    const utr = labeledUtrMatch?.[1] || any12Match?.[1] || rzpPayIdMatch?.[1] || alphaRefMatch?.[1];
 
     const ordMatch = text.match(/\b(ord_[a-f0-9]{16})\b/i);
     const orderId = ordMatch?.[1]?.toLowerCase();
@@ -584,8 +607,12 @@ export class PaymentVerificationService {
       });
     }
 
-    const hasBankBridge = Boolean(await BankCreditEvent.exists({}));
-    const hasAutoProvider = hasRazorpayApi || hasCashfreeApi || hasBankBridge;
+    const [hasBankBridge, imapCfg] = await Promise.all([
+      BankCreditEvent.exists({}),
+      SettingsService.getImapAlertConfig(),
+    ]);
+    const hasImap = imapCfg.enabled && Boolean(imapCfg.user && imapCfg.password);
+    const hasAutoProvider = hasRazorpayApi || hasCashfreeApi || hasImap || Boolean(hasBankBridge);
     return {
       verified: false,
       status: 'pending_verification',
@@ -593,8 +620,66 @@ export class PaymentVerificationService {
       hasAutoProvider,
       message: hasAutoProvider
         ? 'Waiting for automated gateway settlement — credits will activate automatically the moment payment completes.'
-        : 'Automated gateway not configured yet. Connect Razorpay API Keys, Cashfree PG Keys, or UPI Bank Alert Webhook in Admin → System → Integrations.',
+        : 'Automated verification ready for setup. Connect Merchant UPI ID + Bank Alert Webhook / Email Auto-Reader (or Razorpay / Cashfree keys) in Admin → System → Integrations.',
     };
+  }
+
+  static async syncImapCreditEmails(): Promise<{ scanned: number; credited: number; matched: number }> {
+    const imapCfg = await SettingsService.getImapAlertConfig();
+    if (!imapCfg.enabled || !imapCfg.user || !imapCfg.password) {
+      return { scanned: 0, credited: 0, matched: 0 };
+    }
+
+    let credited = 0;
+    let matched = 0;
+    try {
+      const emails = await ImapAlertReaderService.fetchRecentUnreadCreditEmails(imapCfg, 15);
+      const redis = getRedisClient();
+      for (const email of emails) {
+        const cacheKey = `${imapCfg.user}:${email.uid}`;
+        if (this.seenImapUids.has(cacheKey)) continue;
+        try {
+          const alreadySeen = await redis.get(`imap:uid:${cacheKey}`);
+          if (alreadySeen) {
+            this.seenImapUids.add(cacheKey);
+            continue;
+          }
+        } catch {}
+
+        const parsed = this.parseBankSms(email.bodyText);
+        if (parsed.amount && parsed.utr) {
+          const res = await this.ingestBankCreditEvent({
+            utr: parsed.utr,
+            amount: parsed.amount,
+            sender: email.from,
+            source: 'email_imap_auto',
+            rawText: email.bodyText,
+            orderIdHint: parsed.orderId,
+          }).catch(() => null);
+          if (res) {
+            credited += 1;
+            if (res.matched) matched += 1;
+          }
+        }
+
+        this.seenImapUids.add(cacheKey);
+        if (this.seenImapUids.size > 1000) {
+          const first = this.seenImapUids.values().next().value;
+          if (first) this.seenImapUids.delete(first);
+        }
+        try {
+          await redis.set(`imap:uid:${cacheKey}`, '1', 'EX', 86400 * 7);
+        } catch {}
+      }
+
+      this.lastImapSyncAt = new Date().toISOString();
+      this.lastImapSyncStatus = `Synced (${emails.length} unread scanned, ${matched} order(s) auto-confirmed)`;
+      return { scanned: emails.length, credited, matched };
+    } catch (err: any) {
+      this.lastImapSyncAt = new Date().toISOString();
+      this.lastImapSyncStatus = `Error: ${err?.message || 'IMAP sync failed'}`;
+      return { scanned: 0, credited: 0, matched: 0 };
+    }
   }
 
   static verifyGenericOrUpiSignature(rawBody: string, secret: string, sigHeader?: string, directSecretHeader?: string): boolean {
@@ -615,9 +700,18 @@ export class PaymentVerificationService {
       if (this.pollingBusy) return;
       this.pollingBusy = true;
       try {
-        const rzpCfg = await SettingsService.getRazorpayConfig();
+        const [rzpCfg, imapCfg] = await Promise.all([
+          SettingsService.getRazorpayConfig(),
+          SettingsService.getImapAlertConfig(),
+        ]);
         const hasRzp = Boolean(rzpCfg.keyId && rzpCfg.keySecret);
         const hasCf = Boolean(rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey);
+        const hasImap = imapCfg.enabled && Boolean(imapCfg.user && imapCfg.password);
+
+        if (hasImap) {
+          await this.syncImapCreditEmails().catch(() => {});
+        }
+
         if (!hasRzp && !hasCf) return;
 
         const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);

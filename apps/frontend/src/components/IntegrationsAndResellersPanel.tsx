@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../services/api';
-import { Bot, CreditCard, Users, Plus, Trash2, Send, Save, CheckCircle, AlertCircle } from 'lucide-react';
+import { Bot, CreditCard, Users, Plus, Trash2, Send, Save, CheckCircle, AlertCircle, Mail, KeyRound, Copy, Zap } from 'lucide-react';
 
 export const IntegrationsAndResellersPanel: React.FC = () => {
   const [integrations, setIntegrations] = useState<any>(null);
@@ -17,6 +17,15 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
   const [cfAppId, setCfAppId] = useState('');
   const [cfSecretKey, setCfSecretKey] = useState('');
   const [cfEnv, setCfEnv] = useState<'production' | 'sandbox'>('production');
+  const [imapEnabled, setImapEnabled] = useState(false);
+  const [imapHost, setImapHost] = useState('imap.gmail.com');
+  const [imapPort, setImapPort] = useState(993);
+  const [imapUser, setImapUser] = useState('');
+  const [imapPassword, setImapPassword] = useState('');
+  const [generatedWebhookSecret, setGeneratedWebhookSecret] = useState('');
+  const [sampleSmsText, setSampleSmsText] = useState('Dear Customer, INR 10.00 credited to your A/c XXXX1234 via UPI Ref No 434099881122 -SBI');
+  const [testingImap, setTestingImap] = useState(false);
+  const [testingSms, setTestingSms] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [resellers, setResellers] = useState<any[]>([]);
@@ -41,6 +50,12 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
       setUpiVpa(intRes.data.razorpay?.upiVpa || '');
       setUpiPayeeName(intRes.data.razorpay?.upiPayeeName || 'Karvion Technologies');
       setCfEnv(intRes.data.cashfree?.env || 'production');
+      if (intRes.data.imapAlert) {
+        setImapEnabled(Boolean(intRes.data.imapAlert.enabled));
+        setImapHost(intRes.data.imapAlert.host || 'imap.gmail.com');
+        setImapPort(Number(intRes.data.imapAlert.port || 993));
+        setImapUser(intRes.data.imapAlert.user || '');
+      }
     }
     if (resRes.success) {
       setResellers(resRes.data || []);
@@ -78,18 +93,81 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
             ...(cfSecretKey ? { secretKey: cfSecretKey } : {}),
             env: cfEnv,
           },
+          imapAlert: {
+            enabled: imapEnabled,
+            host: imapHost,
+            port: Number(imapPort) || 993,
+            user: imapUser,
+            ...(imapPassword ? { password: imapPassword } : {}),
+          },
         }),
       },
       'admin'
     );
     if (res.success) {
-      setStatusMsg({ type: 'success', text: 'Telegram & Razorpay secrets encrypted and saved.' });
+      setStatusMsg({ type: 'success', text: 'Telegram, UPI, Cashfree & Email Alert settings encrypted and saved.' });
       setTgToken('');
       setRzpKeySecret('');
+      setImapPassword('');
       loadData();
     } else {
       setStatusMsg({ type: 'error', text: res.error?.message || 'Failed to save integrations' });
     }
+  };
+
+  const generateUpiSecret = async () => {
+    setStatusMsg(null);
+    const res = await apiRequest('/api/v1/admin/system/integrations/upi-alert/generate-secret', { method: 'POST' }, 'admin');
+    if (res.success && res.data?.secret) {
+      setGeneratedWebhookSecret(res.data.secret);
+      setStatusMsg({
+        type: 'success',
+        text: `Generated & saved UPI Alert Webhook Secret! Copy it below into MacroDroid / SMS Forwarder.`,
+      });
+      loadData();
+    } else {
+      setStatusMsg({ type: 'error', text: res.error?.message || 'Failed to generate secret' });
+    }
+  };
+
+  const testUpiSmsParser = async () => {
+    setTestingSms(true);
+    setStatusMsg(null);
+    const res = await apiRequest(
+      '/api/v1/admin/system/integrations/upi-alert/test',
+      { method: 'POST', body: JSON.stringify({ rawText: sampleSmsText, record: false }) },
+      'admin'
+    );
+    setTestingSms(false);
+    setStatusMsg({
+      type: res.success && res.data?.parsed?.amount && res.data?.parsed?.utr ? 'success' : 'error',
+      text: res.message || res.error?.message || 'Parser test completed',
+    });
+  };
+
+  const testImapConnection = async () => {
+    setTestingImap(true);
+    setStatusMsg(null);
+    const res = await apiRequest(
+      '/api/v1/admin/system/integrations/imap/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          host: imapHost,
+          port: Number(imapPort) || 993,
+          user: imapUser,
+          ...(imapPassword ? { password: imapPassword } : {}),
+          syncNow: true,
+        }),
+      },
+      'admin'
+    );
+    setTestingImap(false);
+    setStatusMsg({
+      type: res.success ? 'success' : 'error',
+      text: res.message || res.error?.message || 'IMAP connection test finished',
+    });
+    loadData();
   };
 
   const testTelegram = async () => {
@@ -281,11 +359,112 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
                 </select>
               </div>
             </div>
-            <div className="bg-[#050508] border border-[#2A1A4A] p-2.5 text-[10px] text-[#A39BAD] space-y-1">
-              <div className="text-[#C77DFF] font-bold uppercase">Instant Automated Webhooks:</div>
-              <div>Razorpay Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/razorpay</code></div>
+            <div className="bg-[#050508] border border-emerald-500/40 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-bold text-emerald-400 uppercase flex items-center gap-1.5">
+                  <Mail className="w-3.5 h-3.5" /> No-KYC Email Auto-Reader (Gmail / IMAP)
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={imapEnabled}
+                    onChange={(e) => setImapEnabled(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>Auto-Poll Bank / Razorpay.me Emails</span>
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder="imap.gmail.com"
+                  value={imapHost}
+                  onChange={(e) => setImapHost(e.target.value)}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none sm:col-span-2"
+                />
+                <input
+                  type="number"
+                  placeholder="993"
+                  value={imapPort}
+                  onChange={(e) => setImapPort(Number(e.target.value))}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="email"
+                  placeholder="Bank / Razorpay alert Gmail address"
+                  value={imapUser}
+                  onChange={(e) => setImapUser(e.target.value)}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                />
+                <input
+                  type="password"
+                  placeholder={integrations?.imapAlert?.hasPassword ? 'App Password saved (enter to update)' : '16-char Gmail App Password'}
+                  value={imapPassword}
+                  onChange={(e) => setImapPassword(e.target.value)}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#A39BAD]">
+                <span>{integrations?.imapAlert?.lastStatus || 'Polls UNSEEN credit emails every 5s automatically'}</span>
+                <button
+                  type="button"
+                  disabled={testingImap}
+                  onClick={testImapConnection}
+                  className="px-2.5 py-1 bg-emerald-950/60 border border-emerald-500/40 hover:bg-emerald-800/70 text-emerald-200 font-bold uppercase"
+                >
+                  {testingImap ? 'Testing...' : 'Test Email & Sync Now'}
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-[#050508] border border-[#2A1A4A] p-3 space-y-2 text-[10px] text-[#A39BAD]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#C77DFF] font-bold uppercase flex items-center gap-1">
+                  <Zap className="w-3.5 h-3.5" /> No-KYC Phone SMS / Notification Webhook
+                </span>
+                <button
+                  type="button"
+                  onClick={generateUpiSecret}
+                  className="px-2 py-1 bg-[#1B1230] border border-[#A020F0]/50 hover:bg-[#A020F0] text-white font-bold uppercase flex items-center gap-1"
+                >
+                  <KeyRound className="w-3 h-3" /> Generate Webhook Secret
+                </button>
+              </div>
+              <div>POST URL: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/upi-alert</code></div>
+              <div>Header: <code className="text-white">x-webhook-secret</code> ({integrations?.upiAlertWebhook?.secretMasked || 'karvion_payment_webhook_secret'})</div>
+              {generatedWebhookSecret && (
+                <div className="p-2 bg-emerald-950/50 border border-emerald-500/40 text-emerald-200 flex items-center justify-between gap-2">
+                  <span>New Secret: <code>{generatedWebhookSecret}</code></span>
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(generatedWebhookSecret)}
+                    className="px-2 py-0.5 bg-emerald-800 text-white uppercase flex items-center gap-1"
+                  >
+                    <Copy className="w-3 h-3" /> Copy
+                  </button>
+                </div>
+              )}
+              <div>JSON Body: <code className="text-white">{'{"rawText": "{sms_or_notification_text}"}'}</code></div>
+              <div className="flex gap-2 pt-1">
+                <input
+                  type="text"
+                  value={sampleSmsText}
+                  onChange={(e) => setSampleSmsText(e.target.value)}
+                  className="flex-1 bg-[#100D17] border border-[#2A1A4A] px-2 py-1 text-[10px] text-white"
+                />
+                <button
+                  type="button"
+                  disabled={testingSms}
+                  onClick={testUpiSmsParser}
+                  className="px-2.5 py-1 bg-[#1B1230] border border-[#2A1A4A] hover:border-[#A020F0] text-white font-bold uppercase"
+                >
+                  {testingSms ? 'Testing...' : 'Test SMS Parser'}
+                </button>
+              </div>
+              <div className="pt-1 border-t border-[#1F1930]">Razorpay Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/razorpay</code></div>
               <div>Cashfree Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/cashfree</code></div>
-              <div>UPI SMS Forwarder: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/upi-alert</code> (Header: <code>x-webhook-secret</code>)</div>
               <div>Public Checkout: <code className="text-emerald-400">https://api.karviontechnologies.in/pay</code></div>
             </div>
           </div>

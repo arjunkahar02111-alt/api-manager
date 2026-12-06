@@ -11,6 +11,7 @@ const calcCredits = (amount: number, costPerHit: number, bonusPercent = 0): numb
 
 export const AdminPayments: React.FC = () => {
   const [orders, setOrders] = useState<any[]>([]);
+  const [bankEvents, setBankEvents] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
   const [apis, setApis] = useState<any[]>([]);
@@ -42,8 +43,9 @@ export const AdminPayments: React.FC = () => {
 
   const fetchPayments = async () => {
     setLoading(true);
-    const [ordRes, txRes, custRes, apiRes, intRes, formulaRes] = await Promise.all([
+    const [ordRes, bankRes, txRes, custRes, apiRes, intRes, formulaRes] = await Promise.all([
       apiRequest('/api/v1/admin/billing/orders', {}, 'admin'),
+      apiRequest('/api/v1/admin/billing/bank-events', {}, 'admin'),
       apiRequest('/api/v1/admin/billing/transactions', {}, 'admin'),
       apiRequest('/api/v1/admin/customers?limit=100', {}, 'admin'),
       apiRequest('/api/v1/admin/apis?limit=100', {}, 'admin'),
@@ -51,6 +53,7 @@ export const AdminPayments: React.FC = () => {
       apiRequest('/api/v1/admin/system/token-formula', {}, 'admin'),
     ]);
     if (ordRes.success) setOrders(ordRes.data || []);
+    if (bankRes.success) setBankEvents(bankRes.data || []);
     if (txRes.success) setTransactions(txRes.data || []);
     if (intRes.success) setIntegrations(intRes.data);
     if (formulaRes.success && formulaRes.data) {
@@ -254,11 +257,13 @@ export const AdminPayments: React.FC = () => {
         </div>
         <div className="bg-[#100D17] border border-[#2A1A4A] p-4 space-y-1">
           <div className="flex items-center justify-between">
-            <span className="text-[#A39BAD] uppercase text-[10px]">UPI Bank SMS / Alert Webhook</span>
-            <span className="text-emerald-400 font-bold">LISTENING</span>
+            <span className="text-[#A39BAD] uppercase text-[10px]">No-KYC UPI SMS / Email Auto-Verify</span>
+            <span className={integrations?.imapAlert?.configured || integrations?.razorpay?.upiVpa ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+              {integrations?.imapAlert?.configured ? 'EMAIL + SMS LIVE' : integrations?.razorpay?.upiVpa ? 'UPI + SMS LIVE' : 'SETUP NEEDED'}
+            </span>
           </div>
           <div className="text-[11px] text-[#7A7185] truncate">
-            POST /api/v1/webhooks/payments/upi-alert
+            POST /api/v1/webhooks/payments/upi-alert • {bankEvents.length} event(s)
           </div>
         </div>
       </div>
@@ -546,7 +551,7 @@ export const AdminPayments: React.FC = () => {
             </select>
             <input
               type="number"
-              min="10"
+              min="1"
               value={orderForm.amount}
               onChange={(e) => setOrderForm({ ...orderForm, amount: Number(e.target.value) })}
               placeholder="Amount (INR)"
@@ -561,6 +566,27 @@ export const AdminPayments: React.FC = () => {
           </p>
         </form>
       </div>
+
+      {bankEvents.length > 0 && (
+        <div className="bg-[#100D17] border border-[#2A1A4A] p-5 space-y-3">
+          <div className="text-xs font-bold text-emerald-400 uppercase tracking-wider">
+            Incoming Bank SMS &amp; Email Credit Events ({bankEvents.length})
+          </div>
+          <div className="divide-y divide-[#1F1930] text-xs max-h-48 overflow-y-auto">
+            {bankEvents.slice(0, 10).map((ev) => (
+              <div key={ev._id} className="py-2 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <span className="text-white font-bold">{ev.currency} {ev.amount}</span>{' '}
+                  <span className="text-[#A39BAD]">UTR/Ref: <code>{ev.utr}</code> ({ev.source})</span>
+                </div>
+                <span className={ev.consumedByOrderId ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
+                  {ev.consumedByOrderId ? `Matched ${ev.consumedByOrderId}` : 'Awaiting Order'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {transactions.length > 0 && (
         <div className="bg-[#100D17] border border-[#2A1A4A] p-5 space-y-3">
