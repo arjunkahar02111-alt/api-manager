@@ -124,10 +124,15 @@ export class ImapAlertReaderService {
       });
     });
 
+    const normalizedPass =
+      opts.host.toLowerCase().includes('gmail') || /^[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}$/i.test(opts.password.trim())
+        ? opts.password.replace(/\s+/g, '')
+        : opts.password;
+
     await this.sendImapCommand(
       socket,
       'A1',
-      `LOGIN "${escapeImapQuoted(opts.user)}" "${escapeImapQuoted(opts.password)}"`
+      `LOGIN "${escapeImapQuoted(opts.user.trim())}" "${escapeImapQuoted(normalizedPass)}"`
     );
     return socket;
   }
