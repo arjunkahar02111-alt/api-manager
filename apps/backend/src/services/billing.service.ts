@@ -340,8 +340,7 @@ export class BillingService {
     if (!paymentLinkUrl && rzpCfg.razorpayMeUrl && provider === 'generic_webhook') {
       const base = rzpCfg.razorpayMeUrl.trim().replace(/\/+$/, '');
       const normalized = base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`;
-      const amtSuffix = Number(params.amount) > 0 && !/\/\d+(\.\d+)?$/.test(normalized) ? `/${params.amount}` : '';
-      paymentLinkUrl = `${normalized}${amtSuffix}`;
+      paymentLinkUrl = normalized;
       provider = 'razorpay_me';
     }
 

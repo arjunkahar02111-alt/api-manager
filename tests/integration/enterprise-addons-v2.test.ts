@@ -132,7 +132,7 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       .send({ customerId, amount: 499, currency: 'INR', purpose: 'wallet_topup' });
     expect(rzpMeOrder.status).toBe(201);
     expect(rzpMeOrder.body.data.provider).toBe('razorpay_me');
-    expect(rzpMeOrder.body.data.paymentLinkUrl).toBe('https://razorpay.me/@arjunkahar/499');
+    expect(rzpMeOrder.body.data.paymentLinkUrl).toBe('https://razorpay.me/@arjunkahar');
 
     const markPaidRes = await request(app)
       .post(`/api/v1/admin/billing/orders/${rzpMeOrder.body.data.orderId}/mark-paid`)
@@ -318,13 +318,17 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
         message: { chat: { id: 5551234 }, from: { username: 'addon_v2_client' }, text: '10' },
       });
       expect(directTenRes.handled).toBe(true);
-      expect(directTenRes.reply).toContain('https://razorpay.me/@arjunkahar/10');
+      expect(directTenRes.reply).toContain('10');
+      expect(directTenRes.reply).toContain('https://razorpay.me/@arjunkahar');
+      expect(directTenRes.reply).not.toContain('https://razorpay.me/@arjunkahar/10');
 
       const directOneRes = await TelegramBotService.processUpdate({
         message: { chat: { id: 5551234 }, from: { username: 'addon_v2_client' }, text: '₹1' },
       });
       expect(directOneRes.handled).toBe(true);
-      expect(directOneRes.reply).toContain('https://razorpay.me/@arjunkahar/1');
+      expect(directOneRes.reply).toContain('1');
+      expect(directOneRes.reply).toContain('https://razorpay.me/@arjunkahar');
+      expect(directOneRes.reply).not.toContain('https://razorpay.me/@arjunkahar/1');
 
       // Buying a second API with a separate API key keeps BOTH keys & APIs permanently listed on Telegram
       const pickNewApiRes = await TelegramBotService.processUpdate({
