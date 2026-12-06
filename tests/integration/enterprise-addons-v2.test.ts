@@ -300,6 +300,18 @@ describe('Enterprise Add-Ons V2 Suite (Failover, Billing, Telegram, RBAC, Sandbo
       expect(customAmtRes.handled).toBe(true);
       expect(customAmtRes.reply).toContain('250');
       expect(customAmtRes.reply).toContain('Tokens You Receive');
+
+      // Duplicate update_id must be ignored (no double reply!)
+      const firstDedup = await TelegramBotService.processUpdate({
+        update_id: 999888777,
+        callback_query: { id: 'cb_dedup_1', from: { id: 5551234 }, message: { chat: { id: 5551234 } }, data: 'menu:apis' },
+      });
+      expect(firstDedup.handled).toBe(true);
+      const secondDedup = await TelegramBotService.processUpdate({
+        update_id: 999888777,
+        callback_query: { id: 'cb_dedup_1', from: { id: 5551234 }, message: { chat: { id: 5551234 } }, data: 'menu:apis' },
+      });
+      expect(secondDedup.handled).toBe(false);
     } finally {
       sendSpy.mockRestore();
       ansSpy.mockRestore();

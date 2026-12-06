@@ -25,6 +25,24 @@ export class TelegramBotService {
   private static pollTimer: NodeJS.Timeout | null = null;
   private static pollAbort: AbortController | null = null;
   private static awaitingCustomAmountChats = new Set<string>();
+  private static processedUpdateKeys = new Set<string>();
+
+  private static async claimUpdateOnce(key: string): Promise<boolean> {
+    if (!key) return true;
+    if (this.processedUpdateKeys.has(key)) return false;
+    this.processedUpdateKeys.add(key);
+    if (this.processedUpdateKeys.size > 2000) {
+      const first = this.processedUpdateKeys.values().next().value;
+      if (first) this.processedUpdateKeys.delete(first);
+    }
+    try {
+      const redis = getRedisClient();
+      const ok = await redis.set(`tg:dedup:${key}`, '1', 'EX', 300, 'NX');
+      return ok === 'OK';
+    } catch {
+      return true;
+    }
+  }
 
   static async sendMessage(
     chatId: string | number,
@@ -73,9 +91,10 @@ export class TelegramBotService {
         margin: 2,
         color: { dark: '#050508', light: '#FFFFFF' },
       });
+      const safeCaption = caption.length > 980 ? `${caption.slice(0, 975)}...` : caption;
       const form = new FormData();
       form.append('chat_id', String(chatId));
-      form.append('caption', caption);
+      form.append('caption', safeCaption);
       form.append('parse_mode', 'HTML');
       if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
       form.append('photo', new Blob([new Uint8Array(pngBuf)], { type: 'image/png' }), 'payment-qr.png');
@@ -84,8 +103,14 @@ export class TelegramBotService {
         method: 'POST',
         body: form as any,
       });
-      return resp.statusCode >= 200 && resp.statusCode < 300;
-    } catch {
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        const errBody = await resp.body.text().catch(() => '');
+        console.warn(`[TelegramBot] sendPhoto failed (${resp.statusCode}):`, errBody);
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      console.warn('[TelegramBot] sendQrPhoto error:', err?.message || err);
       return false;
     }
   }
@@ -476,8 +501,11 @@ export class TelegramBotService {
     ]);
     const markup = { inline_keyboard: inlineRows };
 
-    // Send scannable QR photo directly in Telegram chat when running live
-    await this.sendQrPhoto(chatId, qrPayload, text, markup);
+    // Send scannable QR photo directly in Telegram chat; fall back to text message if sendPhoto fails
+    const photoSent = await this.sendQrPhoto(chatId, qrPayload, text, markup);
+    if (!photoSent) {
+      await this.sendMessage(chatId, text, markup);
+    }
 
     return { text, markup };
   }
@@ -584,6 +612,17 @@ export class TelegramBotService {
   }
 
   static async processUpdate(update: any): Promise<{ handled: boolean; reply?: string }> {
+    const dedupKey = update?.update_id
+      ? `upd:${update.update_id}`
+      : update?.callback_query?.id
+        ? `cb:${update.callback_query.id}`
+        : update?.message?.message_id && update?.message?.chat?.id
+          ? `msg:${update.message.chat.id}:${update.message.message_id}`
+          : '';
+    if (dedupKey && !(await this.claimUpdateOnce(dedupKey))) {
+      return { handled: false };
+    }
+
     const cfg = await SettingsService.getTelegramConfig();
 
     if (update?.callback_query) {
@@ -599,8 +638,8 @@ export class TelegramBotService {
         return { handled: true, reply: home.text };
       }
       if (data === 'menu:buy') {
-        const buy = await this.buildBuyPresetsMenu();
         await this.answerCallback(cb.id, 'Select payment amount');
+        const buy = await this.buildBuyPresetsMenu();
         await this.sendMessage(chatId, buy.text, buy.markup);
         return { handled: true, reply: buy.text };
       }
@@ -616,13 +655,12 @@ export class TelegramBotService {
         const amt = Number(data.slice(4));
         const formula = await SettingsService.getTokenFormula();
         if (!isNaN(amt) && amt >= formula.minPaymentInr) {
+          await this.answerCallback(cb.id, `Creating ₹${amt} QR & order...`);
           const orderView = await this.createTopupOrderForChat(chatId, cb.from?.username, amt);
-          await this.answerCallback(cb.id, `QR & Order ₹${amt} ready!`);
-          if (process.env.NODE_ENV === 'test') {
-            await this.sendMessage(chatId, orderView.text, orderView.markup);
-          }
           return { handled: true, reply: orderView.text };
         }
+        await this.answerCallback(cb.id, `Minimum amount is ₹${formula.minPaymentInr}`);
+        return { handled: false };
       }
       if (data === 'menu:status') {
         const st = await this.buildClientStatusText(chatId);
@@ -740,9 +778,6 @@ export class TelegramBotService {
         if (!isNaN(amt) && amt >= formula.minPaymentInr) {
           this.awaitingCustomAmountChats.delete(chatId);
           const orderView = await this.createTopupOrderForChat(chatId, msg.from?.username, amt);
-          if (process.env.NODE_ENV === 'test') {
-            await this.sendMessage(chatId, orderView.text, orderView.markup);
-          }
           return { handled: true, reply: orderView.text };
         }
         reply = `Enter a valid amount >= ₹${formula.minPaymentInr}, e.g. <code>250</code>.`;
@@ -805,9 +840,6 @@ export class TelegramBotService {
           reply = `💳 Usage: <code>/topup 100</code> (minimum ₹${formula.minPaymentInr})`;
         } else {
           const orderView = await this.createTopupOrderForChat(chatId, msg.from?.username, amt);
-          if (process.env.NODE_ENV === 'test') {
-            await this.sendMessage(chatId, orderView.text, orderView.markup);
-          }
           return { handled: true, reply: orderView.text };
         }
       } else if (cmd === '/announcements') {
@@ -939,6 +971,8 @@ export class TelegramBotService {
 
     this.pollingActive = true;
     console.log('[TelegramBot] Starting long-polling command listener...');
+    // Clear any stale webhook so webhook + getUpdates never conflict/duplicate
+    request(`https://api.telegram.org/bot${cfg.botToken}/deleteWebhook?drop_pending_updates=false`, { method: 'POST' }).catch(() => {});
     this.registerCommands(cfg.botToken).catch(() => {});
 
     const pollOnce = async () => {

@@ -295,6 +295,7 @@ async function main() {
     BACKEND_PORT: '3000',
     GATEWAY_PORT: '3001',
     REDIS_MOCK: 'true',
+    TELEGRAM_POLLING: 'false',
     JWT_ADMIN_SECRET: 'super_secret_jwt_admin_key_32_chars_minimum',
     JWT_CUSTOMER_SECRET: 'super_secret_jwt_customer_key_32_chars_minimum',
     DATA_ENCRYPTION_KEY: 'e1f98a2b5c7d3e4f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f',
