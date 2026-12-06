@@ -50,7 +50,7 @@ const ApiCatalogSchema = new Schema<ApiCatalogDocument>(
     parameterMappings: { type: Schema.Types.Mixed, default: [] },
     requestBodyType: {
       type: String,
-      enum: ['none', 'json', 'form-urlencoded', 'multipart', 'text', 'xml'],
+      enum: ['none', 'json', 'form-urlencoded', 'multipart', 'text', 'xml', 'raw', 'binary', 'graphql'],
       default: 'none',
     },
     responseEnvelope: {

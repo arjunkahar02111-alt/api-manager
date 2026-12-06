@@ -36,7 +36,9 @@ export const PublicPayPage: React.FC = () => {
   const [order, setOrder] = useState<any>(null);
   const [qrSvg, setQrSvg] = useState<string>('');
   const [utrInput, setUtrInput] = useState('');
+  const [showManualLookup, setShowManualLookup] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [openingCheckout, setOpeningCheckout] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [provisionedKey, setProvisionedKey] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -136,7 +138,68 @@ export const PublicPayPage: React.FC = () => {
 
   const selectedApi = (config?.apis || []).find((a: any) => a.id === selectedApiId);
   const calcHits =
-    selectedApi && selectedApi.pricePerCall > 0 ? Math.floor(Number(amount || 0) / Number(selectedApi.pricePerCall)) : null;
+    selectedApi && selectedApi.pricePerCall > 0
+      ? Math.floor(Number(amount || 0) / Number(selectedApi.pricePerCall))
+      : Math.floor(Number(amount || 0));
+
+  const launchRazorpayCheckout = async (ord: any) => {
+    if (!ord?.razorpayOrderId || !ord?.razorpayKeyId) return;
+    setOpeningCheckout(true);
+    try {
+      if (!(window as any).Razorpay) {
+        await new Promise<void>((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+          s.onload = () => resolve();
+          s.onerror = () => reject(new Error('Unable to load Razorpay Checkout script'));
+          document.body.appendChild(s);
+        });
+      }
+      const rzp = new (window as any).Razorpay({
+        key: ord.razorpayKeyId,
+        amount: Math.round(Number(ord.amount) * 100),
+        currency: ord.currency || 'INR',
+        name: 'Karvion API Manager',
+        description: `Instant API Credits (${ord.orderId})`,
+        order_id: ord.razorpayOrderId,
+        handler: async (resp: any) => {
+          setVerifying(true);
+          const verifyRes = await apiRequest(
+            `/api/v1/pay/orders/${ord.orderId}/verify`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                razorpay_payment_id: resp.razorpay_payment_id,
+                razorpay_order_id: resp.razorpay_order_id,
+                razorpay_signature: resp.razorpay_signature,
+              }),
+            },
+            'none'
+          );
+          setVerifying(false);
+          if (verifyRes.success && verifyRes.data?.verified) {
+            if (verifyRes.data.provisionedKey) setProvisionedKey(verifyRes.data.provisionedKey);
+            setOrder((prev: any) => ({ ...(prev || {}), ...verifyRes.data, status: 'paid' }));
+            setFeedback({
+              type: 'success',
+              text: verifyRes.data.message || 'Payment confirmed automatically! Credits unlocked.',
+            });
+          } else {
+            setFeedback({
+              type: 'error',
+              text: verifyRes.error?.message || verifyRes.data?.message || 'Verification pending',
+            });
+          }
+        },
+        theme: { color: '#A020F0' },
+      });
+      rzp.open();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.message || 'Could not open Razorpay Checkout' });
+    } finally {
+      setOpeningCheckout(false);
+    }
+  };
 
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +223,9 @@ export const PublicPayPage: React.FC = () => {
     if (res.success && res.data) {
       setOrder(res.data);
       navigate(`/pay/${res.data.orderId}`, { replace: true });
+      if (res.data.razorpayOrderId && res.data.razorpayKeyId) {
+        launchRazorpayCheckout(res.data);
+      }
     } else {
       setFeedback({ type: 'error', text: res.error?.message || 'Unable to create order' });
     }
@@ -346,10 +412,12 @@ export const PublicPayPage: React.FC = () => {
                     ))}
                   </select>
                 </div>
-                {calcHits !== null && selectedApi && (
+                {calcHits !== null && (
                   <div className="text-emerald-400 font-bold flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5" />
-                    ₹{amount} ÷ ₹{selectedApi.pricePerCall}/hit = {calcHits} hits on {selectedApi.name}
+                    {selectedApi && selectedApi.pricePerCall > 0
+                      ? `₹${amount} ÷ ₹${selectedApi.pricePerCall}/hit = ${calcHits} API Credits (= ${calcHits} Requests)`
+                      : `₹${amount} = ${calcHits} Unified API Credits (= ${calcHits} API Request Tokens)`}
                   </div>
                 )}
               </div>
@@ -391,10 +459,12 @@ export const PublicPayPage: React.FC = () => {
                 </div>
               </div>
               <div className="bg-[#050508] border border-emerald-500/30 p-3">
-                <div className="text-[10px] text-[#7A7185] uppercase">New Wallet Balance</div>
+                <div className="text-[10px] text-[#7A7185] uppercase">API Credits (= Request Tokens)</div>
                 <div className="text-lg font-bold text-emerald-400 mt-0.5">
-                  {order.currency} {order.walletBalance ?? order.amount}
-                  {order.creditsGranted ? ` (${order.creditsGranted} hits)` : ''}
+                  {order.credits ?? order.creditsGranted ?? Math.floor(order.amount)} Credits
+                  <span className="text-xs text-[#A39BAD] font-normal ml-2">
+                    (Wallet: {order.currency} {order.walletBalance ?? order.amount})
+                  </span>
                 </div>
               </div>
               {(order.utr || order.providerPaymentId) && (
@@ -473,77 +543,129 @@ export const PublicPayPage: React.FC = () => {
               )}
 
               <div className="space-y-2.5 text-xs">
+                {order.razorpayOrderId && order.razorpayKeyId && (
+                  <button
+                    type="button"
+                    disabled={openingCheckout || verifying}
+                    onClick={() => launchRazorpayCheckout(order)}
+                    className="w-full py-3 bg-[#A020F0] hover:bg-[#7B2FFF] disabled:opacity-50 text-white font-bold uppercase flex items-center justify-center gap-2"
+                  >
+                    <Zap className="w-4 h-4" />
+                    {openingCheckout ? 'Opening Razorpay Checkout...' : `Pay ${order.currency} ${order.amount} & Auto-Confirm Instantly`}
+                  </button>
+                )}
+
                 {order.upiUri && (
                   <a
                     href={order.upiUri}
                     className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold uppercase flex items-center justify-center gap-2"
                   >
-                    <Smartphone className="w-4 h-4" /> Pay Instantly via GPay / PhonePe / Paytm
+                    <Smartphone className="w-4 h-4" /> Pay via GPay / PhonePe / Paytm UPI
                   </a>
                 )}
 
-                <a
-                  href={order.paymentLinkUrl || config?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar'}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-full py-2.5 bg-[#A020F0] hover:bg-[#7B2FFF] text-white font-bold uppercase flex items-center justify-center gap-2"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  Pay {order.currency} {order.amount} via Razorpay
-                </a>
+                {(order.paymentLinkUrl || !order.razorpayOrderId) && (
+                  <a
+                    href={order.paymentLinkUrl || config?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="w-full py-2.5 bg-[#1B1230] border border-[#A020F0]/60 hover:bg-[#A020F0] text-white font-bold uppercase flex items-center justify-center gap-2"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    {order.provider === 'cashfree'
+                      ? `Open Cashfree Checkout (${order.currency} ${order.amount})`
+                      : `Open Payment Link (${order.currency} ${order.amount})`}
+                  </a>
+                )}
               </div>
 
               <div className="bg-[#050508] border border-[#2A1A4A] p-3 text-[11px] text-[#A39BAD] flex items-center justify-between">
                 <span className="flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                  Live WebSocket auto-confirmation listening...
+                  100% Automated Confirmation Active — listening every 3s...
                 </span>
                 <button
                   type="button"
                   onClick={() => loadOrder(order.orderId, true)}
                   className="text-[#C77DFF] hover:text-white flex items-center gap-1"
                 >
-                  <RefreshCw className="w-3 h-3" /> Check
+                  <RefreshCw className="w-3 h-3" /> Check Now
                 </button>
               </div>
             </div>
 
-            {/* Instant Verification Panel */}
-            <form onSubmit={handleInstantVerify} className="bg-[#100D17] border-2 border-[#2A1A4A] p-6 space-y-4">
+            {/* Automated Verification Status Panel */}
+            <div className="bg-[#100D17] border-2 border-[#2A1A4A] p-6 space-y-4">
               <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Step 2 — Instant UPI Verification
+                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Fully Automated Payment Confirmation
               </div>
               <p className="text-xs text-[#A39BAD] leading-relaxed">
-                Paid on Razorpay or UPI? Enter your <strong className="text-white">12-digit UPI UTR / RRN</strong> (from GPay, PhonePe, Paytm, or Bank SMS) or Razorpay ID (<code>pay_...</code>) for instantaneous verification &amp; automatic credit activation.
+                No manual admin approval needed. As soon as your payment settles via{' '}
+                <strong className="text-white">
+                  {order.provider === 'razorpay'
+                    ? 'Razorpay Checkout / Webhook'
+                    : order.provider === 'cashfree'
+                      ? 'Cashfree PG / Webhook'
+                      : 'Bank UPI Alert Bridge / Razorpay API'}
+                </strong>
+                , your API credits &amp; tokens unlock automatically on this page.
               </p>
 
-              <div className="space-y-2 text-xs">
-                <label className="block text-[10px] text-[#7A7185] uppercase">
-                  12-Digit UPI UTR / RRN or Razorpay Payment ID
-                </label>
-                <input
-                  type="text"
-                  value={utrInput}
-                  onChange={(e) => setUtrInput(e.target.value)}
-                  placeholder="e.g. 434012345678 or pay_Pxyz..."
-                  className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] outline-none px-3 py-2.5 text-white"
-                />
+              <div className="bg-[#050508] border border-[#2A1A4A] p-4 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#7A7185] uppercase text-[10px]">Automated Provider</span>
+                  <span className="text-[#C77DFF] font-bold uppercase">{order.provider}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#7A7185] uppercase text-[10px]">Credits Upon Settlement</span>
+                  <span className="text-emerald-400 font-bold">
+                    +{order.costPerHit ? Math.floor(order.amount / order.costPerHit) : Math.floor(order.amount)} API Credits
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#7A7185] uppercase text-[10px]">Approval Mode</span>
+                  <span className="text-emerald-400 font-bold">100% SYSTEM AUTOMATED</span>
+                </div>
               </div>
 
               <button
-                type="submit"
+                type="button"
+                onClick={() => loadOrder(order.orderId, true)}
                 disabled={verifying}
                 className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold uppercase flex items-center justify-center gap-2"
               >
-                <Zap className="w-4 h-4" />
-                {verifying ? 'Verifying with Payment Rail...' : 'Verify Payment & Unlock Credits Now'}
+                <RefreshCw className={`w-4 h-4 ${verifying ? 'animate-spin' : ''}`} />
+                Check Gateway Settlement Status Now
               </button>
 
-              <div className="pt-2 border-t border-[#1F1930] text-[11px] text-[#7A7185] space-y-1">
-                <div>• Duplicate / already-used UTR numbers are blocked automatically.</div>
-                <div>• Credits unlock on your API key the instant verification succeeds.</div>
+              <div className="pt-2 border-t border-[#1F1930] text-[11px] text-[#7A7185]">
+                <button
+                  type="button"
+                  onClick={() => setShowManualLookup(!showManualLookup)}
+                  className="text-[#C77DFF] hover:underline"
+                >
+                  {showManualLookup ? 'Hide Transaction ID Lookup' : 'Already paid? Verify by Razorpay ID / 12-digit UTR'}
+                </button>
+                {showManualLookup && (
+                  <form onSubmit={handleInstantVerify} className="mt-3 space-y-2">
+                    <input
+                      type="text"
+                      value={utrInput}
+                      onChange={(e) => setUtrInput(e.target.value)}
+                      placeholder="12-digit UTR / pay_..."
+                      className="w-full bg-[#050508] border border-[#2A1A4A] focus:border-[#A020F0] outline-none px-3 py-2 text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={verifying}
+                      className="w-full py-2 bg-[#A020F0] hover:bg-[#7B2FFF] text-white text-xs font-bold uppercase"
+                    >
+                      {verifying ? 'Verifying with Gateway API...' : 'Auto-Verify Reference'}
+                    </button>
+                  </form>
+                )}
               </div>
-            </form>
+            </div>
           </div>
         )}
       </div>

@@ -81,11 +81,37 @@ export function parseCurlCommand(rawCommand: string): ParsedCurl {
   const dataParts: string[] = [];
   let hasData = false;
   let isForm = false;
+  let forceGet = false;
+
+  const IGNORED_VALUE_FLAGS = new Set([
+    '-m',
+    '--max-time',
+    '--connect-timeout',
+    '-b',
+    '--cookie',
+    '-c',
+    '--cookie-jar',
+    '-e',
+    '--referer',
+    '--retry',
+    '--retry-delay',
+    '-o',
+    '--output',
+    '-x',
+    '--proxy',
+    '--resolve',
+    '--interface',
+    '--ciphers',
+    '--http1.1',
+    '--http2',
+  ]);
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
 
-    if (token === '-X' || token === '--request') {
+    if (token === '-G' || token === '--get') {
+      forceGet = true;
+    } else if (token === '-X' || token === '--request') {
       if (i + 1 < tokens.length) {
         method = tokens[++i].toUpperCase();
       }
@@ -134,14 +160,20 @@ export function parseCurlCommand(rawCommand: string): ParsedCurl {
       if (i + 1 < tokens.length) {
         url = tokens[++i];
       }
+    } else if (IGNORED_VALUE_FLAGS.has(token)) {
+      if (i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
+        i++;
+      }
     } else if (!token.startsWith('-') && !url) {
       // First non-flag argument is the target URL
       url = token;
     }
   }
 
-  // If method was not explicitly given but body was supplied, default method to POST
-  if (method === 'GET' && hasData) {
+  // If method was not explicitly given: -G forces GET (moving -d parts to query), otherwise data defaults to POST
+  if (forceGet) {
+    method = 'GET';
+  } else if (method === 'GET' && hasData) {
     method = 'POST';
   }
 
@@ -157,8 +189,17 @@ export function parseCurlCommand(rawCommand: string): ParsedCurl {
 
   try {
     const parsedUrl = new URL(url);
+    if (forceGet && dataParts.length > 0) {
+      for (const part of dataParts) {
+        const sp = new URLSearchParams(part);
+        sp.forEach((v, k) => parsedUrl.searchParams.set(k, v));
+      }
+      url = parsedUrl.toString();
+      hasData = false;
+      dataParts.length = 0;
+    }
     origin = parsedUrl.origin;
-    pathname = parsedUrl.pathname || '/';
+    pathname = (parsedUrl.pathname || '/').replace(/%7B/gi, '{').replace(/%7D/gi, '}');
     parsedUrl.searchParams.forEach((val, key) => {
       queryParams[key] = val;
     });

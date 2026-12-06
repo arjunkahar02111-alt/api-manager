@@ -1,0 +1,241 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import request from 'supertest';
+import crypto from 'node:crypto';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
+import RedisMock from 'ioredis-mock';
+
+vi.mock('ioredis', () => {
+  return {
+    Redis: RedisMock,
+    default: RedisMock,
+  };
+});
+
+import { app } from '../../apps/backend/src/app.js';
+import { AuthService } from '../../apps/backend/src/services/auth.service.js';
+import { SettingsService } from '../../apps/backend/src/services/settings.service.js';
+import { PaymentOrder, Customer } from '../../apps/backend/src/database/models/index.js';
+import { UniversalRequestAnalyzer } from '@arjun/shared';
+import { ValidateApiInputSchema, PublishImportedApiSchema } from '@arjun/schemas';
+
+let mongoServer: MongoMemoryServer;
+let adminToken: string;
+
+describe('Automated Payment Confirmation, Unified Credits & API Diagnosis Suite', () => {
+  beforeAll(async () => {
+    mongoServer = await MongoMemoryServer.create();
+    await mongoose.connect(mongoServer.getUri());
+    await AuthService.seedSuperAdmin();
+
+    const loginRes = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ username: 'admin', password: 'AdminStrongSecurePassword2026!' });
+    adminToken = loginRes.body.data.accessToken;
+  }, 240000);
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    if (mongoServer) await mongoServer.stop();
+  });
+
+  it('1. should parse OpenAPI integer/cookie, Postman body/headers/auth, and cURL -G/-F/{id} without enum errors', () => {
+    // OpenAPI with integer + cookie + formData
+    const openApi = JSON.stringify({
+      openapi: '3.0.0',
+      info: { title: 'Enum Test API', version: '1.0' },
+      servers: [{ url: 'https://api.example.com' }],
+      paths: {
+        '/items/{id}': {
+          get: {
+            parameters: [
+              { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
+              { name: 'session', in: 'cookie', required: false, schema: { type: 'string' } },
+            ],
+          },
+        },
+      },
+    });
+    const oaAnalyzed = UniversalRequestAnalyzer.analyze(openApi, 'openapi');
+    expect(oaAnalyzed.parameterDefinitions.find((p) => p.name === 'id')?.type).toBe('number');
+    expect(oaAnalyzed.parameterDefinitions.find((p) => p.name === 'session')?.in).toBe('header');
+
+    // Validate against Zod schemas (must NOT throw enum errors even with raw OpenAPI types)
+    expect(() =>
+      ValidateApiInputSchema.parse({
+        name: oaAnalyzed.name,
+        upstreamBaseUrl: oaAnalyzed.upstreamBaseUrl,
+        upstreamPath: oaAnalyzed.upstreamPath,
+        method: 'get',
+        requestBodyType: 'raw',
+        parameterMappings: [
+          { clientName: 'id', clientIn: 'path', providerName: 'id', providerIn: 'path' },
+        ],
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      PublishImportedApiSchema.parse({
+        name: oaAnalyzed.name,
+        slug: oaAnalyzed.slug,
+        gatewayPath: oaAnalyzed.gatewayPath,
+        upstreamBaseUrl: oaAnalyzed.upstreamBaseUrl,
+        upstreamPath: oaAnalyzed.upstreamPath,
+        allowedMethods: ['get'],
+        requestBodyType: 'raw',
+        parameterDefinitions: [
+          { name: 'count', in: 'query', type: 'integer', required: false },
+          { name: 'avatar', in: 'formData', type: 'file', required: false },
+        ],
+        parameterMappings: oaAnalyzed.parameterMappings,
+      })
+    ).not.toThrow();
+
+    // Postman with headers + bearer auth + JSON body
+    const postman = JSON.stringify({
+      info: { name: 'Postman Full', schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json' },
+      item: [
+        {
+          name: 'Create Order',
+          request: {
+            method: 'POST',
+            url: 'https://api.shop.example.com/v1/orders?env=prod',
+            header: [{ key: 'X-Tenant', value: 'acme' }],
+            auth: { type: 'bearer', bearer: [{ key: 'token', value: 'pm_secret_tok' }] },
+            body: { mode: 'raw', raw: '{"sku":"A1","qty":3}' },
+          },
+        },
+      ],
+    });
+    const pmAnalyzed = UniversalRequestAnalyzer.analyze(postman, 'postman');
+    expect(pmAnalyzed.method).toBe('POST');
+    expect(pmAnalyzed.requestBodyType).toBe('json');
+    expect(pmAnalyzed.authConfig.type).toBe('bearer_token');
+    expect(pmAnalyzed.sampleHeaders?.['x-tenant']).toBe('acme');
+    expect(pmAnalyzed.parameterDefinitions.some((p) => p.name === 'sku')).toBe(true);
+
+    // cURL with -G, --max-time, and {id}
+    const curl = 'curl -G --max-time 10 "https://api.example.com/users/{userId}" -d "active=true"';
+    const curlAnalyzed = UniversalRequestAnalyzer.analyze(curl, 'curl');
+    expect(curlAnalyzed.method).toBe('GET');
+    expect(curlAnalyzed.upstreamBaseUrl).toBe('https://api.example.com');
+    expect(curlAnalyzed.parameterDefinitions.some((p) => p.name === 'userId' && p.in === 'path')).toBe(true);
+    expect(curlAnalyzed.parameterDefinitions.some((p) => p.name === 'active' && p.in === 'query')).toBe(true);
+  });
+
+  it('2. should block API publishing when requireLiveTest=true and live test did not PASS', async () => {
+    const res = await request(app)
+      .post('/api/v1/admin/apis/import/publish')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Unverified API',
+        slug: 'unverified-api',
+        gatewayPath: '/unverified-api',
+        upstreamBaseUrl: 'https://api.example.com',
+        upstreamPath: '/test',
+        allowedMethods: ['GET'],
+        requireLiveTest: true,
+        validationReport: { status: 'FAIL' },
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.success).toBe(false);
+  });
+
+  it('3. should block SSRF private/loopback APIs in POST /admin/apis/diagnose', async () => {
+    const res = await request(app)
+      .post('/api/v1/admin/apis/diagnose')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ rawInput: 'http://127.0.0.1:8080/internal-admin' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.report.status).toBe('BLOCKED');
+  });
+
+  it('4. should automatically confirm Razorpay checkout signature and Cashfree webhook and credit unified tokens', async () => {
+    await SettingsService.setSecret('razorpay_key_id', 'rzp_test_123456', 'Test Key ID', 'test');
+    await SettingsService.setSecret('razorpay_key_secret', 'rzp_secret_test_abc', 'Test Secret', 'test');
+    await SettingsService.setSecret('cashfree_app_id', 'cf_app_test', 'Cashfree App', 'test');
+    await SettingsService.setSecret('cashfree_secret_key', 'cf_secret_test_xyz', 'Cashfree Secret', 'test');
+
+    // 4a. Razorpay Checkout HMAC signature auto-confirmation (no manual admin approval)
+    const ord1 = await PaymentOrder.create({
+      orderId: 'ord_auto_rzp_01',
+      provider: 'razorpay',
+      customerUsername: 'auto_buyer_1',
+      amount: 250,
+      currency: 'INR',
+      purpose: 'new_key_provision',
+      extendDays: 30,
+      razorpayOrderId: 'order_RzpTest999',
+      status: 'created',
+      createdBy: 'public_checkout',
+    });
+
+    const sig1 = crypto
+      .createHmac('sha256', 'rzp_secret_test_abc')
+      .update(`${ord1.razorpayOrderId}|pay_RzpAuto123`)
+      .digest('hex');
+
+    const verifyRes = await request(app)
+      .post(`/api/v1/pay/orders/${ord1.orderId}/verify`)
+      .send({
+        razorpay_order_id: ord1.razorpayOrderId,
+        razorpay_payment_id: 'pay_RzpAuto123',
+        razorpay_signature: sig1,
+      });
+
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.data.verified).toBe(true);
+    expect(verifyRes.body.data.status).toBe('paid');
+    expect(verifyRes.body.data.creditsGranted).toBe(250);
+    expect(verifyRes.body.data.provisionedKey).toMatch(/^arjun_live_/);
+
+    const cust1 = await Customer.findOne({ username: 'auto_buyer_1' }).lean();
+    expect(cust1?.walletBalance).toBe(250);
+    expect((cust1 as any)?.credits).toBe(250);
+    expect(cust1?.billingMode).toBe('wallet');
+
+    // 4b. Cashfree signed webhook auto-confirmation
+    await PaymentOrder.create({
+      orderId: 'ord_auto_cf_02',
+      provider: 'cashfree',
+      customerId: cust1!._id.toString(),
+      customerUsername: 'auto_buyer_1',
+      amount: 150,
+      currency: 'INR',
+      purpose: 'wallet_topup',
+      extendDays: 30,
+      cashfreeOrderId: 'ord_auto_cf_02',
+      status: 'created',
+      createdBy: 'public_checkout',
+    });
+
+    const cfPayload = {
+      type: 'PAYMENT_SUCCESS_WEBHOOK',
+      data: {
+        order: { order_id: 'ord_auto_cf_02', order_amount: 150 },
+        payment: { cf_payment_id: '99887766', payment_status: 'SUCCESS', bank_reference: '434011223344' },
+      },
+    };
+    const cfRaw = JSON.stringify(cfPayload);
+    const cfTs = '1733480000';
+    const cfSig = crypto
+      .createHmac('sha256', 'cf_secret_test_xyz')
+      .update(`${cfTs}${cfRaw}`)
+      .digest('base64');
+
+    const cfRes = await request(app)
+      .post('/api/v1/webhooks/payments/cashfree')
+      .set('x-webhook-signature', cfSig)
+      .set('x-webhook-timestamp', cfTs)
+      .send(cfPayload);
+
+    expect(cfRes.status).toBe(200);
+    expect(cfRes.body.data.order.status).toBe('paid');
+
+    const custAfter = await Customer.findById(cust1!._id).lean();
+    expect(custAfter?.walletBalance).toBe(400);
+    expect((custAfter as any)?.credits).toBe(400);
+  });
+});

@@ -51,10 +51,14 @@ export const AdminApis: React.FC = () => {
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<any | null>(null);
 
-  // Quick Auto-Connect State
+  // Quick Auto-Connect + Mandatory Live Diagnosis State
   const [quickUrl, setQuickUrl] = useState('');
   const [quickName, setQuickName] = useState('');
   const [quickCategory, setQuickCategory] = useState('Main APIs');
+  const [quickDiagnosing, setQuickDiagnosing] = useState(false);
+  const [quickDiagnosis, setQuickDiagnosis] = useState<{ analyzed: any; report: any } | null>(null);
+  const [quickTestQueryJson, setQuickTestQueryJson] = useState('{}');
+  const [quickTestBodyText, setQuickTestBodyText] = useState('');
   const [quickLoading, setQuickLoading] = useState(false);
   const [quickSuccess, setQuickSuccess] = useState<any | null>(null);
   const [quickError, setQuickError] = useState<string | null>(null);
@@ -62,7 +66,7 @@ export const AdminApis: React.FC = () => {
 
   const navigate = useNavigate();
 
-  // Advanced Manual Modal State
+  // Advanced Manual Modal State + Live Test State
   const [formData, setFormData] = useState({
     name: '',
     slug: '',
@@ -73,10 +77,18 @@ export const AdminApis: React.FC = () => {
     upstreamBaseUrl: 'https://httpbin.org',
     upstreamPath: '/get',
     allowedMethods: ['GET'],
+    requestBodyType: 'none',
+    sampleQueryJson: '{}',
+    sampleBodyText: '',
+    authType: 'none',
+    authParamName: '',
+    authCredentialValue: '',
     timeoutMs: 30000,
     maxRequestBytes: 10485760,
     maxResponseBytes: 10485760,
   });
+  const [manualTesting, setManualTesting] = useState(false);
+  const [manualReport, setManualReport] = useState<any | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -90,23 +102,104 @@ export const AdminApis: React.FC = () => {
     setLoading(false);
   };
 
-  const handleQuickAutoConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleQuickDiagnose = async (e?: React.FormEvent, useOverrides = false) => {
+    if (e) e.preventDefault();
     if (!quickUrl.trim()) return;
+
+    setQuickDiagnosing(true);
+    setQuickError(null);
+    setQuickSuccess(null);
+
+    let sampleQueryParams: any = undefined;
+    let sampleBody: any = undefined;
+    if (useOverrides) {
+      try {
+        if (quickTestQueryJson.trim()) sampleQueryParams = JSON.parse(quickTestQueryJson);
+      } catch {}
+      if (quickTestBodyText.trim()) {
+        try {
+          sampleBody = JSON.parse(quickTestBodyText);
+        } catch {
+          sampleBody = quickTestBodyText;
+        }
+      }
+    }
+
+    try {
+      const res = await apiRequest(
+        '/api/v1/admin/apis/diagnose',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            rawInput: quickUrl.trim(),
+            inputType: 'auto',
+            name: quickName.trim() || undefined,
+            ...(sampleQueryParams ? { sampleQueryParams } : {}),
+            ...(sampleBody !== undefined ? { sampleBody } : {}),
+          }),
+        },
+        'admin'
+      );
+
+      if (!res.success) {
+        setQuickError(res.error?.message || 'Failed to diagnose API');
+        setQuickDiagnosis(null);
+      } else {
+        setQuickDiagnosis(res.data);
+        if (!useOverrides && res.data?.analyzed) {
+          setQuickTestQueryJson(JSON.stringify(res.data.analyzed.sampleQueryParams || {}, null, 2));
+          setQuickTestBodyText(
+            res.data.analyzed.sampleBody !== undefined
+              ? typeof res.data.analyzed.sampleBody === 'string'
+                ? res.data.analyzed.sampleBody
+                : JSON.stringify(res.data.analyzed.sampleBody, null, 2)
+              : ''
+          );
+        }
+      }
+    } catch (err: any) {
+      setQuickError(err.message || 'Diagnosis failed');
+    } finally {
+      setQuickDiagnosing(false);
+    }
+  };
+
+  const handleQuickAutoConnect = async () => {
+    if (!quickUrl.trim() || quickDiagnosis?.report?.status !== 'PASS') return;
 
     setQuickLoading(true);
     setQuickError(null);
     setQuickSuccess(null);
 
+    let sampleQueryParams: any = undefined;
+    let sampleBody: any = undefined;
     try {
-      const res = await apiRequest('/api/v1/admin/apis/auto-connect', {
-        method: 'POST',
-        body: JSON.stringify({
-          targetUrl: quickUrl.trim(),
-          name: quickName.trim() || undefined,
-          category: quickCategory || 'Main APIs',
-        }),
-      }, 'admin');
+      if (quickTestQueryJson.trim()) sampleQueryParams = JSON.parse(quickTestQueryJson);
+    } catch {}
+    if (quickTestBodyText.trim()) {
+      try {
+        sampleBody = JSON.parse(quickTestBodyText);
+      } catch {
+        sampleBody = quickTestBodyText;
+      }
+    }
+
+    try {
+      const res = await apiRequest(
+        '/api/v1/admin/apis/auto-connect',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            targetUrl: quickUrl.trim(),
+            name: quickName.trim() || undefined,
+            category: quickCategory || 'Main APIs',
+            requireLiveTest: true,
+            sampleQueryParams,
+            sampleBody,
+          }),
+        },
+        'admin'
+      );
 
       if (!res.success) {
         setQuickError(res.error?.message || 'Failed to auto-connect API');
@@ -117,6 +210,7 @@ export const AdminApis: React.FC = () => {
       setQuickSuccess(res.data);
       setQuickUrl('');
       setQuickName('');
+      setQuickDiagnosis(null);
       fetchApis();
     } catch (err: any) {
       setQuickError(err.message || 'Auto-connect failed');
@@ -125,14 +219,98 @@ export const AdminApis: React.FC = () => {
     }
   };
 
+  const handleRunManualTest = async () => {
+    setManualTesting(true);
+    setFormError(null);
+    setManualReport(null);
+
+    let sampleQueryParams: any = undefined;
+    let sampleBody: any = undefined;
+    try {
+      if (formData.sampleQueryJson.trim()) sampleQueryParams = JSON.parse(formData.sampleQueryJson);
+    } catch {
+      setFormError('Invalid JSON in Sample Query Params');
+      setManualTesting(false);
+      return;
+    }
+    if (formData.sampleBodyText.trim()) {
+      try {
+        sampleBody = JSON.parse(formData.sampleBodyText);
+      } catch {
+        sampleBody = formData.sampleBodyText;
+      }
+    }
+
+    const res = await apiRequest(
+      '/api/v1/admin/apis/diagnose',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: formData.name || 'Manual API',
+          upstreamBaseUrl: formData.upstreamBaseUrl,
+          upstreamPath: formData.upstreamPath,
+          method: formData.allowedMethods[0] || 'GET',
+          requestBodyType: formData.requestBodyType,
+          authConfig: {
+            type: formData.authType,
+            paramName: formData.authParamName || undefined,
+            credentialValue: formData.authCredentialValue || undefined,
+          },
+          sampleQueryParams,
+          sampleBody,
+          timeoutMs: formData.timeoutMs,
+        }),
+      },
+      'admin'
+    );
+    setManualTesting(false);
+    if (!res.success) {
+      setFormError(res.error?.message || 'Live test failed');
+      return;
+    }
+    setManualReport(res.data?.report || null);
+  };
+
   const handleCreateApiManual = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    if (manualReport?.status !== 'PASS') {
+      setFormError('Run Live Test & Diagnosis first — API can only be created once live testing passes with output.');
+      return;
+    }
 
-    const res = await apiRequest('/api/v1/admin/apis', {
-      method: 'POST',
-      body: JSON.stringify(formData),
-    }, 'admin');
+    const res = await apiRequest(
+      '/api/v1/admin/apis',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: formData.name,
+          slug: formData.slug,
+          description: formData.description,
+          category: formData.category,
+          version: formData.version,
+          gatewayPath: formData.gatewayPath,
+          upstreamBaseUrl: formData.upstreamBaseUrl,
+          upstreamPath: formData.upstreamPath,
+          allowedMethods: formData.allowedMethods,
+          requestBodyType: formData.requestBodyType,
+          authConfig:
+            formData.authType !== 'none'
+              ? {
+                  type: formData.authType,
+                  paramName: formData.authParamName || undefined,
+                  credentialValue: formData.authCredentialValue || undefined,
+                }
+              : undefined,
+          timeoutMs: formData.timeoutMs,
+          maxRequestBytes: formData.maxRequestBytes,
+          maxResponseBytes: formData.maxResponseBytes,
+          requireLiveTest: true,
+          validationReport: manualReport,
+        }),
+      },
+      'admin'
+    );
 
     if (!res.success) {
       setFormError(res.error?.message || 'Failed to create API');
@@ -140,6 +318,7 @@ export const AdminApis: React.FC = () => {
     }
 
     setShowAddModal(false);
+    setManualReport(null);
     fetchApis();
   };
 
@@ -223,6 +402,7 @@ export const AdminApis: React.FC = () => {
             onClick={() => {
               setShowAddModal(true);
               setFormError(null);
+              setManualReport(null);
             }}
             className="px-4 py-2 bg-[#121212] border-2 border-white hover:bg-white hover:text-black text-white text-xs font-bold uppercase tracking-widest transition-colors font-mono flex items-center gap-2 rounded-none"
           >
@@ -301,54 +481,172 @@ export const AdminApis: React.FC = () => {
           </div>
         )}
 
-        <form onSubmit={handleQuickAutoConnect} className="space-y-5">
+        <form onSubmit={(e) => handleQuickDiagnose(e, false)} className="space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
             <div className="md:col-span-8">
               <label className="block text-[11px] font-bold text-white uppercase tracking-[0.1em] mb-2 font-mono">
-                Main Upstream API URL or cURL <span className="text-[#EF4444]">*</span>
+                Any API URL, cURL, OpenAPI JSON, or Postman JSON <span className="text-[#EF4444]">*</span>
               </label>
-              <input
-                type="text"
+              <textarea
+                rows={3}
                 required
                 value={quickUrl}
-                onChange={(e) => setQuickUrl(e.target.value)}
-                placeholder=""
+                onChange={(e) => {
+                  setQuickUrl(e.target.value);
+                  setQuickDiagnosis(null);
+                }}
+                placeholder="Paste any GET/POST/PUT/DELETE URL, cURL command, OpenAPI JSON, or Postman collection..."
                 className="w-full bg-[#0A0A0A] border-2 border-[#333333] focus:border-white focus:outline-none px-4 py-3 text-xs font-mono text-white placeholder-[#525252] rounded-none transition-colors"
               />
             </div>
-            <div className="md:col-span-4">
-              <label className="block text-[11px] font-bold text-white uppercase tracking-[0.1em] mb-2 font-mono">
-                API Name (Optional)
-              </label>
-              <input
-                type="text"
-                value={quickName}
-                onChange={(e) => setQuickName(e.target.value)}
-                placeholder=""
-                className="w-full bg-[#0A0A0A] border-2 border-[#333333] focus:border-white focus:outline-none px-4 py-3 text-xs text-white placeholder-[#525252] rounded-none transition-colors"
-              />
+            <div className="md:col-span-4 space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold text-white uppercase tracking-[0.1em] mb-2 font-mono">
+                  API Name (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={quickName}
+                  onChange={(e) => setQuickName(e.target.value)}
+                  placeholder="e.g. Vehicle Lookup"
+                  className="w-full bg-[#0A0A0A] border-2 border-[#333333] focus:border-white focus:outline-none px-4 py-3 text-xs text-white placeholder-[#525252] rounded-none transition-colors"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={quickDiagnosing || !quickUrl.trim()}
+                className="w-full py-3 px-4 bg-white text-[#0A0A0A] border-2 border-white hover:bg-[#EF4444] hover:border-[#EF4444] hover:text-white text-xs font-bold uppercase tracking-[0.1em] transition-colors flex items-center justify-center gap-2 rounded-none disabled:opacity-40 font-mono"
+              >
+                {quickDiagnosing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>DIAGNOSING &amp; TESTING LIVE...</span>
+                  </>
+                ) : (
+                  <>
+                    <Activity className="w-4 h-4" />
+                    <span>[ DIAGNOSE &amp; LIVE TEST ]</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
 
-          <div className="flex justify-end pt-2">
-            <button
-              type="submit"
-              disabled={quickLoading || !quickUrl.trim()}
-              className="py-3 px-6 bg-white text-[#0A0A0A] border-2 border-white hover:bg-[#EF4444] hover:border-[#EF4444] hover:text-white text-xs font-bold uppercase tracking-[0.12em] transition-colors flex items-center gap-2 rounded-none disabled:opacity-40 font-mono"
-            >
-              {quickLoading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>ANALYZING & DEPLOYING...</span>
-                </>
-              ) : (
-                <>
-                  <Zap className="w-4 h-4" />
-                  <span>[ DEPLOY GATEWAY PROXY ]</span>
-                </>
+          {quickDiagnosis && (
+            <div className="bg-[#0A0A0A] border-2 border-[#262626] p-5 space-y-4 font-mono text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#262626] pb-3">
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 bg-[#EF4444] text-white font-bold uppercase">
+                    {quickDiagnosis.analyzed?.method || quickDiagnosis.report?.method || 'GET'}
+                  </span>
+                  <span className="text-white font-bold truncate max-w-lg">
+                    {quickDiagnosis.report?.targetUrl || quickDiagnosis.analyzed?.upstreamBaseUrl}
+                  </span>
+                </div>
+                <span
+                  className={`px-2.5 py-1 text-[10px] font-bold uppercase border ${
+                    quickDiagnosis.report?.status === 'PASS'
+                      ? 'bg-[#052E16] border-[#16A34A] text-[#22C55E]'
+                      : 'bg-[#260A0A] border-[#EF4444] text-[#EF4444]'
+                  }`}
+                >
+                  {quickDiagnosis.report?.status || 'FAIL'}
+                  {quickDiagnosis.report?.statusCode ? ` · HTTP ${quickDiagnosis.report.statusCode}` : ''}
+                  {quickDiagnosis.report?.durationMs ? ` · ${quickDiagnosis.report.durationMs}ms` : ''}
+                </span>
+              </div>
+
+              {quickDiagnosis.report?.diagnosisSummary && (
+                <div
+                  className={`p-3 border text-xs ${
+                    quickDiagnosis.report.status === 'PASS'
+                      ? 'bg-[#052E16]/50 border-[#16A34A] text-emerald-300'
+                      : 'bg-[#260A0A] border-[#EF4444] text-rose-300'
+                  }`}
+                >
+                  {quickDiagnosis.report.diagnosisSummary}
+                </div>
               )}
-            </button>
-          </div>
+
+              {quickDiagnosis.analyzed?.parameterDefinitions?.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] text-[#A3A3A3] uppercase">
+                    Diagnosed Parameters ({quickDiagnosis.analyzed.parameterDefinitions.length}) · Body:{' '}
+                    {quickDiagnosis.analyzed.requestBodyType || 'none'} · Auth:{' '}
+                    {quickDiagnosis.analyzed.authConfig?.type || 'none'}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {quickDiagnosis.analyzed.parameterDefinitions.map((p: any, idx: number) => (
+                      <span key={idx} className="px-2 py-1 bg-[#121212] border border-[#333333] text-[11px] text-white">
+                        {p.name} <span className="text-cyan-400">({p.in}:{p.type})</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(quickDiagnosis.report?.sampleResponseFull || quickDiagnosis.report?.sampleResponseSnippet) && (
+                <div>
+                  <div className="text-[10px] text-[#A3A3A3] uppercase mb-1">
+                    Live Testing Output ({quickDiagnosis.report.responseSizeBytes ?? 0} bytes):
+                  </div>
+                  <pre className="bg-[#121212] border border-[#262626] p-3 text-[11px] text-[#22C55E] overflow-x-auto max-h-56">
+                    {quickDiagnosis.report.sampleResponseFull || quickDiagnosis.report.sampleResponseSnippet}
+                  </pre>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#262626]">
+                <div>
+                  <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1">Test Query Params (JSON)</label>
+                  <textarea
+                    rows={2}
+                    value={quickTestQueryJson}
+                    onChange={(e) => setQuickTestQueryJson(e.target.value)}
+                    className="w-full bg-[#121212] border border-[#333333] p-2 text-[11px] text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1">Test Body (JSON / Text)</label>
+                  <textarea
+                    rows={2}
+                    value={quickTestBodyText}
+                    onChange={(e) => setQuickTestBodyText(e.target.value)}
+                    className="w-full bg-[#121212] border border-[#333333] p-2 text-[11px] text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={quickDiagnosing}
+                  onClick={() => handleQuickDiagnose(undefined, true)}
+                  className="px-4 py-2 bg-[#121212] border border-white hover:bg-white hover:text-black text-white text-xs font-bold uppercase"
+                >
+                  Re-Run Live Test
+                </button>
+                <button
+                  type="button"
+                  disabled={quickLoading || quickDiagnosis.report?.status !== 'PASS'}
+                  onClick={handleQuickAutoConnect}
+                  className="px-6 py-2.5 bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-40 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2"
+                >
+                  {quickLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>DEPLOYING...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Zap className="w-4 h-4" />
+                      <span>[ DEPLOY VERIFIED GATEWAY PROXY ]</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
         </form>
       </div>
 
@@ -677,30 +975,162 @@ export const AdminApis: React.FC = () => {
 
           <div>
             <label className="block text-[11px] font-bold text-white uppercase tracking-wider mb-1 font-mono">
-              Upstream Path & Query Secrets
+              Upstream Path &amp; Query Secrets
             </label>
             <input
               type="text"
               value={formData.upstreamPath}
-              onChange={(e) => setFormData({ ...formData, upstreamPath: e.target.value })}
+              onChange={(e) => {
+                setFormData({ ...formData, upstreamPath: e.target.value });
+                setManualReport(null);
+              }}
               className="w-full bg-[#0A0A0A] border-2 border-[#333333] focus:border-white px-3 py-2 text-xs text-white font-mono rounded-none"
             />
           </div>
 
-          <div className="flex justify-end gap-3 pt-4 border-t-2 border-[#262626]">
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-[11px] font-bold text-white uppercase tracking-wider mb-1 font-mono">
+                HTTP Method
+              </label>
+              <select
+                value={formData.allowedMethods[0] || 'GET'}
+                onChange={(e) => {
+                  setFormData({ ...formData, allowedMethods: [e.target.value] });
+                  setManualReport(null);
+                }}
+                className="w-full bg-[#0A0A0A] border-2 border-[#333333] px-3 py-2 text-xs text-white font-mono"
+              >
+                {['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'].map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-white uppercase tracking-wider mb-1 font-mono">
+                Body Type
+              </label>
+              <select
+                value={formData.requestBodyType}
+                onChange={(e) => {
+                  setFormData({ ...formData, requestBodyType: e.target.value });
+                  setManualReport(null);
+                }}
+                className="w-full bg-[#0A0A0A] border-2 border-[#333333] px-3 py-2 text-xs text-white font-mono"
+              >
+                <option value="none">None</option>
+                <option value="json">JSON</option>
+                <option value="form-urlencoded">Form URL-Encoded</option>
+                <option value="multipart">Multipart Form</option>
+                <option value="text">Text</option>
+                <option value="xml">XML</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1 font-mono">Auth Type</label>
+              <select
+                value={formData.authType}
+                onChange={(e) => {
+                  setFormData({ ...formData, authType: e.target.value });
+                  setManualReport(null);
+                }}
+                className="w-full bg-[#0A0A0A] border border-[#333333] px-2.5 py-2 text-xs text-white font-mono"
+              >
+                <option value="none">None</option>
+                <option value="api_key_query">Query Key</option>
+                <option value="api_key_header">Header Key</option>
+                <option value="bearer_token">Bearer Token</option>
+                <option value="basic_auth">Basic Auth</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1 font-mono">Key / Header Name</label>
+              <input
+                type="text"
+                value={formData.authParamName}
+                onChange={(e) => setFormData({ ...formData, authParamName: e.target.value })}
+                placeholder="key / x-api-key"
+                className="w-full bg-[#0A0A0A] border border-[#333333] px-2.5 py-2 text-xs text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1 font-mono">Secret Value</label>
+              <input
+                type="password"
+                value={formData.authCredentialValue}
+                onChange={(e) => setFormData({ ...formData, authCredentialValue: e.target.value })}
+                placeholder="Optional secret"
+                className="w-full bg-[#0A0A0A] border border-[#333333] px-2.5 py-2 text-xs text-white font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1 font-mono">Test Query Params (JSON)</label>
+              <textarea
+                rows={2}
+                value={formData.sampleQueryJson}
+                onChange={(e) => setFormData({ ...formData, sampleQueryJson: e.target.value })}
+                className="w-full bg-[#0A0A0A] border border-[#333333] px-2.5 py-1.5 text-xs text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1 font-mono">Test Request Body</label>
+              <textarea
+                rows={2}
+                value={formData.sampleBodyText}
+                onChange={(e) => setFormData({ ...formData, sampleBodyText: e.target.value })}
+                placeholder="JSON or text body"
+                className="w-full bg-[#0A0A0A] border border-[#333333] px-2.5 py-1.5 text-xs text-white font-mono"
+              />
+            </div>
+          </div>
+
+          {manualReport && (
+            <div className="bg-[#0A0A0A] border border-[#333333] p-3 space-y-2 font-mono text-xs">
+              <div className={manualReport.status === 'PASS' ? 'text-[#22C55E] font-bold' : 'text-[#EF4444] font-bold'}>
+                {manualReport.diagnosisSummary || manualReport.status}
+              </div>
+              {(manualReport.sampleResponseFull || manualReport.sampleResponseSnippet) && (
+                <pre className="bg-[#121212] p-2.5 text-[11px] text-[#22C55E] overflow-x-auto max-h-40">
+                  {manualReport.sampleResponseFull || manualReport.sampleResponseSnippet}
+                </pre>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t-2 border-[#262626]">
             <button
               type="button"
-              onClick={() => setShowAddModal(false)}
-              className="px-4 py-2 border-2 border-transparent hover:border-[#333333] text-xs font-bold uppercase tracking-wider text-[#A3A3A3] hover:text-white rounded-none"
+              disabled={manualTesting}
+              onClick={handleRunManualTest}
+              className="px-4 py-2 bg-[#121212] border-2 border-[#EF4444] text-[#EF4444] hover:bg-[#EF4444] hover:text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
             >
-              Cancel
+              {manualTesting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+              <span>{manualTesting ? 'Testing Live...' : 'Run Live Test & Diagnosis'}</span>
             </button>
-            <button
-              type="submit"
-              className="px-5 py-2.5 bg-white text-black hover:bg-[#EF4444] hover:text-white border-2 border-white hover:border-[#EF4444] text-xs font-bold uppercase tracking-widest rounded-none transition-colors"
-            >
-              Save Configuration
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className="px-4 py-2 border-2 border-transparent hover:border-[#333333] text-xs font-bold uppercase tracking-wider text-[#A3A3A3] hover:text-white rounded-none"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={manualReport?.status !== 'PASS'}
+                className="px-5 py-2.5 bg-white text-black hover:bg-[#EF4444] hover:text-white border-2 border-white hover:border-[#EF4444] text-xs font-bold uppercase tracking-widest rounded-none transition-colors disabled:opacity-40"
+              >
+                Save Verified API
+              </button>
+            </div>
           </div>
         </form>
       </Modal>

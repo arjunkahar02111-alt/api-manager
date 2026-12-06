@@ -108,6 +108,7 @@ export interface ICustomer {
   developerTag?: string;
   resellerId?: string;
   walletBalance?: number;
+  credits?: number;
   billingMode?: 'quota' | 'wallet' | 'hybrid';
   sandboxKeyHash?: string;
   sandboxKeyPrefix?: string;
@@ -183,7 +184,7 @@ export interface IApiCatalog {
   authConfig?: ProviderAuthConfig;
   parameterDefinitions?: ParameterDefinition[];
   parameterMappings?: ParameterMapping[];
-  requestBodyType?: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'text' | 'xml';
+  requestBodyType?: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'text' | 'xml' | 'raw' | 'binary' | 'graphql';
   responseEnvelope?: 'preserve' | 'wrap' | 'header_only';
   validationStatus?: 'PASS' | 'FAIL' | 'WARNING' | 'BLOCKED' | 'NOT_TESTED';
   lastValidationReport?: ApiValidationReport;
@@ -242,7 +243,7 @@ export interface ResponseTransformConfig {
 }
 
 export type ParameterLocation = 'query' | 'header' | 'path' | 'body';
-export type ParameterDataType = 'string' | 'number' | 'boolean' | 'array' | 'object';
+export type ParameterDataType = 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'object' | 'file' | 'any';
 
 export interface ParameterDefinition {
   name: string;
@@ -296,7 +297,14 @@ export interface ApiValidationReport {
   }[];
   statusCode?: number;
   targetUrl?: string;
+  method?: string;
+  responseContentType?: string;
+  responseSizeBytes?: number;
+  responseHeaders?: Record<string, string>;
+  detectedSchema?: { field: string; type: string }[];
+  diagnosisSummary?: string;
   sampleResponseSnippet?: string;
+  sampleResponseFull?: string;
 }
 
 export interface ClientDeliveryPackage {
@@ -743,7 +751,7 @@ export interface IWalletTransaction {
 export interface IPaymentOrder {
   _id: string;
   orderId: string;
-  provider: 'razorpay' | 'razorpay_me' | 'generic_webhook';
+  provider: 'razorpay' | 'razorpay_me' | 'cashfree' | 'generic_webhook';
   customerId?: string;
   customerUsername?: string;
   planId?: string;
@@ -753,7 +761,10 @@ export interface IPaymentOrder {
   extendDays?: number;
   paymentLinkUrl?: string;
   upiUri?: string;
+  razorpayOrderId?: string;
   razorpayPaymentLinkId?: string;
+  cashfreeOrderId?: string;
+  cashfreePaymentSessionId?: string;
   providerPaymentId?: string;
   utr?: string;
   verificationSource?: string;

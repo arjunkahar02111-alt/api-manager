@@ -14,6 +14,7 @@ export interface OpenApiEndpoint {
     required: boolean;
     type: string;
     description?: string;
+    sampleValue?: any;
   }[];
   requestBodyType?: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'text' | 'xml';
   sampleBody?: any;
@@ -64,13 +65,33 @@ export function parseOpenApiSpec(specJsonOrString: string | Record<string, any>)
         const op = pathItem[method];
         const allParams = [...commonParams, ...(op.parameters || [])];
 
-        const parameters = allParams.map((p: any) => ({
-          name: p.name,
-          in: p.in || 'query',
-          required: Boolean(p.required),
-          type: p.schema?.type || p.type || 'string',
-          description: p.description || '',
-        }));
+        const normalizeOpenApiIn = (loc?: string): 'query' | 'header' | 'path' | 'body' => {
+          const l = (loc || 'query').toLowerCase();
+          if (l === 'formdata' || l === 'body') return 'body';
+          if (l === 'cookie' || l === 'header') return 'header';
+          if (l === 'path') return 'path';
+          return 'query';
+        };
+        const normalizeOpenApiType = (t?: string): string => {
+          const lower = (t || 'string').toLowerCase();
+          if (['integer', 'int', 'int32', 'int64', 'float', 'double', 'number'].includes(lower)) return 'number';
+          if (lower === 'boolean' || lower === 'bool') return 'boolean';
+          if (lower === 'array') return 'array';
+          if (lower === 'object') return 'object';
+          if (lower === 'file' || lower === 'binary') return 'file';
+          return 'string';
+        };
+
+        const parameters = allParams
+          .filter((p: any) => p && p.name)
+          .map((p: any) => ({
+            name: p.name,
+            in: normalizeOpenApiIn(p.in),
+            required: Boolean(p.required),
+            type: normalizeOpenApiType(p.schema?.type || p.type),
+            description: p.description || '',
+            sampleValue: p.example ?? p.schema?.example ?? p.schema?.default,
+          }));
 
         let requestBodyType: OpenApiEndpoint['requestBodyType'] = 'none';
         let sampleBody: any = undefined;

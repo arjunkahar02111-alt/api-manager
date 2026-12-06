@@ -45,6 +45,8 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
   // Validation State
   const [validating, setValidating] = useState(false);
   const [validationReport, setValidationReport] = useState<any>(null);
+  const [testQueryJson, setTestQueryJson] = useState('{}');
+  const [testBodyText, setTestBodyText] = useState('');
 
   // Publish State
   const [publishing, setPublishing] = useState(false);
@@ -88,6 +90,14 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
       }
 
       setApiConfig(res.data);
+      setTestQueryJson(JSON.stringify(res.data.sampleQueryParams || {}, null, 2));
+      setTestBodyText(
+        res.data.sampleBody !== undefined
+          ? typeof res.data.sampleBody === 'string'
+            ? res.data.sampleBody
+            : JSON.stringify(res.data.sampleBody, null, 2)
+          : ''
+      );
       if (res.data.authConfig?.type !== 'none') {
         // Pre-fill credential value if static found
         const secretMapping = res.data.parameterMappings?.find((m: any) => m.isProviderCredential);
@@ -108,6 +118,20 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
     setValidating(true);
     setValidationReport(null);
 
+    let parsedQuery = apiConfig.sampleQueryParams;
+    try {
+      if (testQueryJson.trim()) parsedQuery = JSON.parse(testQueryJson);
+    } catch {}
+
+    let parsedBody: any = apiConfig.sampleBody;
+    if (testBodyText.trim()) {
+      try {
+        parsedBody = JSON.parse(testBodyText);
+      } catch {
+        parsedBody = testBodyText;
+      }
+    }
+
     try {
       const payload = {
         name: apiConfig.name,
@@ -120,8 +144,8 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
         },
         parameterMappings: apiConfig.parameterMappings,
         requestBodyType: apiConfig.requestBodyType,
-        sampleBody: apiConfig.sampleBody,
-        sampleQueryParams: apiConfig.sampleQueryParams,
+        sampleBody: parsedBody,
+        sampleQueryParams: parsedQuery,
         sampleHeaders: apiConfig.sampleHeaders,
         timeoutMs: 15000,
       };
@@ -177,6 +201,8 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
         originalCurl: inputTab === 'curl' ? rawInput : undefined,
         sampleRequest: apiConfig.sampleBody,
         sampleResponse: validationReport?.sampleResponseSnippet,
+        requireLiveTest: true,
+        validationReport,
       };
 
       const res = await apiRequest('/api/v1/admin/apis/import/publish', {
@@ -617,13 +643,41 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
                     ))}
                   </div>
 
-                  {validationReport.sampleResponseSnippet && (
+                  {validationReport.diagnosisSummary && (
+                    <div
+                      className={`p-3 border text-xs font-bold ${
+                        validationReport.status === 'PASS'
+                          ? 'bg-[#052E16] border-[#16A34A] text-[#22C55E]'
+                          : 'bg-[#260A0A] border-[#EF4444] text-[#EF4444]'
+                      }`}
+                    >
+                      {validationReport.diagnosisSummary}
+                      {validationReport.statusCode ? ` (HTTP ${validationReport.statusCode} · ${validationReport.durationMs}ms · ${validationReport.responseContentType || 'raw'})` : ''}
+                    </div>
+                  )}
+
+                  {validationReport.detectedSchema?.length > 0 && (
+                    <div className="bg-[#121212] border border-[#262626] p-3">
+                      <span className="block text-[10px] text-[#A3A3A3] uppercase mb-1.5">
+                        Diagnosed Live Response Schema ({validationReport.detectedSchema.length} fields):
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {validationReport.detectedSchema.map((f: any) => (
+                          <span key={f.field} className="px-2 py-0.5 bg-[#0A0A0A] border border-[#333333] text-[10px] text-cyan-300">
+                            {f.field}: <span className="text-[#A3A3A3]">{f.type}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(validationReport.sampleResponseFull || validationReport.sampleResponseSnippet) && (
                     <div className="mt-4">
                       <span className="block text-[10px] text-[#A3A3A3] uppercase mb-1">
-                        Live Response Preview Snippet:
+                        Real Live Testing Output ({validationReport.responseSizeBytes ?? 0} bytes):
                       </span>
-                      <pre className="bg-[#121212] border border-[#262626] p-3 text-[11px] text-[#22C55E] overflow-x-auto max-h-48">
-                        {validationReport.sampleResponseSnippet}
+                      <pre className="bg-[#121212] border border-[#262626] p-3 text-[11px] text-[#22C55E] overflow-x-auto max-h-56">
+                        {validationReport.sampleResponseFull || validationReport.sampleResponseSnippet}
                       </pre>
                     </div>
                   )}
@@ -634,9 +688,32 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
                   <span>Executing provider connectivity and security verification...</span>
                 </div>
               )}
+
+              {/* Editable Test Inputs for Re-Testing */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-[#262626]">
+                <div>
+                  <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1">Test Query Params (JSON)</label>
+                  <textarea
+                    rows={3}
+                    value={testQueryJson}
+                    onChange={(e) => setTestQueryJson(e.target.value)}
+                    className="w-full bg-[#121212] border border-[#333333] p-2 text-[11px] text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-[#A3A3A3] uppercase mb-1">Test Body (JSON / Text)</label>
+                  <textarea
+                    rows={3}
+                    value={testBodyText}
+                    onChange={(e) => setTestBodyText(e.target.value)}
+                    placeholder="Optional for POST/PUT/PATCH"
+                    className="w-full bg-[#121212] border border-[#333333] p-2 text-[11px] text-white font-mono"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="flex justify-between pt-2 border-t border-[#262626]">
+            <div className="flex items-center justify-between pt-2 border-t border-[#262626]">
               <button
                 type="button"
                 onClick={() => setStep(2)}
@@ -644,12 +721,18 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
               >
                 Back
               </button>
-              <button
-                type="button"
-                onClick={handlePublish}
-                disabled={publishing || validationReport?.status === 'BLOCKED'}
-                className="px-6 py-2.5 bg-[#EF4444] text-white hover:bg-[#DC2626] font-bold uppercase tracking-widest flex items-center gap-2 disabled:opacity-40"
-              >
+              <div className="flex items-center gap-3">
+                {validationReport?.status !== 'PASS' && !validating && (
+                  <span className="text-[11px] text-[#EF4444] font-bold">
+                    Live test must PASS with output before publishing.
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handlePublish}
+                  disabled={publishing || validating || validationReport?.status !== 'PASS'}
+                  className="px-6 py-2.5 bg-[#EF4444] text-white hover:bg-[#DC2626] font-bold uppercase tracking-widest flex items-center gap-2 disabled:opacity-40"
+                >
                 {publishing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -662,6 +745,7 @@ export const UniversalApiImporterModal: React.FC<UniversalApiImporterModalProps>
                   </>
                 )}
               </button>
+              </div>
             </div>
           </div>
         )}

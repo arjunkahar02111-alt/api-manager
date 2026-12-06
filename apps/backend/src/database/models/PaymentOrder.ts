@@ -6,7 +6,7 @@ export interface PaymentOrderDocument extends Omit<IPaymentOrder, '_id'>, Docume
 const PaymentOrderSchema = new Schema<PaymentOrderDocument>(
   {
     orderId: { type: String, required: true, unique: true, index: true },
-    provider: { type: String, enum: ['razorpay', 'razorpay_me', 'generic_webhook'], required: true },
+    provider: { type: String, enum: ['razorpay', 'razorpay_me', 'cashfree', 'generic_webhook'], required: true },
     customerId: { type: String, index: true },
     customerUsername: { type: String },
     planId: { type: String },
@@ -20,7 +20,10 @@ const PaymentOrderSchema = new Schema<PaymentOrderDocument>(
     extendDays: { type: Number },
     paymentLinkUrl: { type: String },
     upiUri: { type: String },
+    razorpayOrderId: { type: String, index: true },
     razorpayPaymentLinkId: { type: String, index: true },
+    cashfreeOrderId: { type: String, index: true },
+    cashfreePaymentSessionId: { type: String },
     providerPaymentId: { type: String, index: true },
     utr: { type: String, unique: true, sparse: true, index: true },
     verificationSource: { type: String },

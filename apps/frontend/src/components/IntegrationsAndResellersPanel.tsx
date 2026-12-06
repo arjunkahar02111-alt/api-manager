@@ -14,6 +14,9 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
   const [genericWebhookSecret, setGenericWebhookSecret] = useState('');
   const [upiVpa, setUpiVpa] = useState('');
   const [upiPayeeName, setUpiPayeeName] = useState('Karvion Technologies');
+  const [cfAppId, setCfAppId] = useState('');
+  const [cfSecretKey, setCfSecretKey] = useState('');
+  const [cfEnv, setCfEnv] = useState<'production' | 'sandbox'>('production');
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [resellers, setResellers] = useState<any[]>([]);
@@ -37,6 +40,7 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
       setRzpMeUrl(intRes.data.razorpay?.razorpayMeUrl || 'https://razorpay.me/@arjunkahar');
       setUpiVpa(intRes.data.razorpay?.upiVpa || '');
       setUpiPayeeName(intRes.data.razorpay?.upiPayeeName || 'Karvion Technologies');
+      setCfEnv(intRes.data.cashfree?.env || 'production');
     }
     if (resRes.success) {
       setResellers(resRes.data || []);
@@ -68,6 +72,11 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
             ...(genericWebhookSecret ? { genericWebhookSecret } : {}),
             upiVpa,
             upiPayeeName,
+          },
+          cashfree: {
+            ...(cfAppId ? { appId: cfAppId } : {}),
+            ...(cfSecretKey ? { secretKey: cfSecretKey } : {}),
+            env: cfEnv,
           },
         }),
       },
@@ -243,9 +252,39 @@ export const IntegrationsAndResellersPanel: React.FC = () => {
                 className="w-full bg-[#050508] border border-[#2A1A4A] px-3 py-2 text-xs text-white focus:border-[#A020F0] outline-none"
               />
             </div>
+            <div className="bg-[#050508] border border-[#2A1A4A] p-3 space-y-2">
+              <div className="text-[11px] font-bold text-emerald-400 uppercase">
+                Cashfree Payment Gateway ({integrations?.cashfree?.configured ? 'API Live' : 'Optional Alternative'})
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder={integrations?.cashfree?.appIdMasked || 'Cashfree App ID'}
+                  value={cfAppId}
+                  onChange={(e) => setCfAppId(e.target.value)}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                />
+                <input
+                  type="password"
+                  placeholder={integrations?.cashfree?.hasSecretKey ? 'Secret Key (saved)' : 'Cashfree Secret Key'}
+                  value={cfSecretKey}
+                  onChange={(e) => setCfSecretKey(e.target.value)}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                />
+                <select
+                  value={cfEnv}
+                  onChange={(e) => setCfEnv(e.target.value as 'production' | 'sandbox')}
+                  className="bg-[#100D17] border border-[#2A1A4A] px-2.5 py-1.5 text-xs text-white focus:border-[#A020F0] outline-none"
+                >
+                  <option value="production">Production</option>
+                  <option value="sandbox">Sandbox</option>
+                </select>
+              </div>
+            </div>
             <div className="bg-[#050508] border border-[#2A1A4A] p-2.5 text-[10px] text-[#A39BAD] space-y-1">
-              <div className="text-[#C77DFF] font-bold uppercase">Instant Verification Webhooks:</div>
+              <div className="text-[#C77DFF] font-bold uppercase">Instant Automated Webhooks:</div>
               <div>Razorpay Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/razorpay</code></div>
+              <div>Cashfree Webhook: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/cashfree</code></div>
               <div>UPI SMS Forwarder: <code className="text-white">https://api.karviontechnologies.in/api/v1/webhooks/payments/upi-alert</code> (Header: <code>x-webhook-secret</code>)</div>
               <div>Public Checkout: <code className="text-emerald-400">https://api.karviontechnologies.in/pay</code></div>
             </div>

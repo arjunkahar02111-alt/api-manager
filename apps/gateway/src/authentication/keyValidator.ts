@@ -24,6 +24,7 @@ export interface AuthenticatedCustomerContext {
   keySharingViolations?: number;
   isSandbox?: boolean;
   walletBalance: number;
+  credits: number;
   billingMode: 'quota' | 'wallet' | 'hybrid';
   currency: string;
   allowedCountries?: string[];
@@ -151,6 +152,7 @@ export class KeyValidator {
       keySharingViolations: customer.keySharingViolations || 0,
       isSandbox: isSandboxKey,
       walletBalance: customer.walletBalance ?? 0,
+      credits: customer.credits ?? Math.floor(customer.walletBalance ?? 0),
       billingMode: customer.billingMode || 'quota',
       currency: customer.currency || 'INR',
       allowedCountries: customer.allowedCountries || [],

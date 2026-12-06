@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { request } from 'undici';
-import { timingSafeCompare, ValidationError, NotFoundError } from '@arjun/shared';
+import { timingSafeCompare, ValidationError, NotFoundError, UnauthorizedError } from '@arjun/shared';
 import { PaymentOrder, BankCreditEvent, Customer } from '../database/models/index.js';
 import { BillingService } from './billing.service.js';
 import { SettingsService } from './settings.service.js';
@@ -138,6 +138,70 @@ export class PaymentVerificationService {
       provisionedKey: (res as any).provisionedKey,
       message: `Payment verified instantaneously (${res.order.currency} ${res.order.amount}) via ${params.source}.`,
     };
+  }
+
+  static async verifyRazorpayCheckoutSignature(params: {
+    orderId: string;
+    razorpayOrderId: string;
+    razorpayPaymentId: string;
+    razorpaySignature: string;
+  }): Promise<InstantVerifyResult> {
+    const order = await PaymentOrder.findOne({ orderId: params.orderId });
+    if (!order) throw new NotFoundError(`Payment order ${params.orderId} not found`);
+    if (order.status === 'paid') {
+      return this.verifyOrderInstant(params.orderId);
+    }
+
+    const rzpCfg = await SettingsService.getRazorpayConfig();
+    if (!rzpCfg.keyId || !rzpCfg.keySecret) {
+      throw new ValidationError('Razorpay API credentials are not configured on server.');
+    }
+
+    if (order.razorpayOrderId && order.razorpayOrderId !== params.razorpayOrderId) {
+      throw new UnauthorizedError('Razorpay order ID mismatch', 'INVALID_PAYMENT_SIGNATURE');
+    }
+
+    const expectedSig = crypto
+      .createHmac('sha256', rzpCfg.keySecret)
+      .update(`${params.razorpayOrderId}|${params.razorpayPaymentId}`)
+      .digest('hex');
+
+    if (!timingSafeCompare(expectedSig, params.razorpaySignature)) {
+      throw new UnauthorizedError('Invalid Razorpay checkout signature', 'INVALID_PAYMENT_SIGNATURE');
+    }
+
+    await this.assertReferenceNotConsumed(params.razorpayPaymentId, params.orderId);
+
+    // Double-check capture/amount directly against Razorpay REST API
+    let utr: string | undefined;
+    let overrideAmount: number | undefined;
+    try {
+      const auth = Buffer.from(`${rzpCfg.keyId}:${rzpCfg.keySecret}`).toString('base64');
+      const resp = await request(`https://api.razorpay.com/v1/payments/${params.razorpayPaymentId}`, {
+        method: 'GET',
+        headers: { Authorization: `Basic ${auth}` },
+      });
+      if (resp.statusCode === 200) {
+        const payment = (await resp.body.json()) as any;
+        const paidInr = Number(payment.amount || 0) / 100;
+        if (paidInr + 0.01 < order.amount) {
+          throw new ValidationError(`Paid amount (${paidInr}) is less than order amount (${order.amount}).`);
+        }
+        utr = payment?.acquirer_data?.rrn || payment?.acquirer_data?.upi_transaction_id;
+        if (utr) await this.assertReferenceNotConsumed(utr, params.orderId);
+        if (paidInr > order.amount) overrideAmount = paidInr;
+      }
+    } catch (err: any) {
+      if (err instanceof ValidationError) throw err;
+    }
+
+    return this.confirmVerifiedOrder({
+      orderId: params.orderId,
+      source: 'razorpay_checkout',
+      providerPaymentId: params.razorpayPaymentId,
+      utr,
+      overrideAmount,
+    });
   }
 
   static async ingestBankCreditEvent(input: {
@@ -289,6 +353,38 @@ export class PaymentVerificationService {
       const auth = Buffer.from(`${rzpCfg.keyId}:${rzpCfg.keySecret}`).toString('base64');
       const headers = { Authorization: `Basic ${auth}` };
 
+      // 2a-orders. Check Razorpay Order payments directly if razorpayOrderId is present
+      if (order.razorpayOrderId) {
+        try {
+          const resp = await request(`https://api.razorpay.com/v1/orders/${order.razorpayOrderId}/payments`, {
+            method: 'GET',
+            headers,
+          });
+          if (resp.statusCode === 200) {
+            const list = (await resp.body.json()) as any;
+            const items: any[] = Array.isArray(list?.items) ? list.items : [];
+            const captured = items.find((p) => p.status === 'captured' || p.status === 'authorized');
+            if (captured) {
+              const paidInr = Number(captured.amount || 0) / 100;
+              const rrn = captured?.acquirer_data?.rrn || captured?.acquirer_data?.upi_transaction_id;
+              if (paidInr + 0.01 >= order.amount) {
+                await this.assertReferenceNotConsumed(captured.id, orderId);
+                if (rrn) await this.assertReferenceNotConsumed(rrn, orderId);
+                return this.confirmVerifiedOrder({
+                  orderId,
+                  source: 'razorpay_api_order',
+                  providerPaymentId: captured.id,
+                  utr: rrn,
+                  overrideAmount: paidInr > order.amount ? paidInr : undefined,
+                });
+              }
+            }
+          }
+        } catch (err: any) {
+          console.warn(`[Verify] Razorpay order check skipped for ${orderId}:`, err.message);
+        }
+      }
+
       // 2a. Check linked Payment Link ID if present
       if (order.razorpayPaymentLinkId) {
         try {
@@ -382,7 +478,64 @@ export class PaymentVerificationService {
       }
     }
 
-    // 3. Not matched automatically yet -> persist UTR claim & alert admin immediately for 1-tap backup
+    // 2d. Live Cashfree PG Order Verification
+    const hasCashfreeApi = Boolean(rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey);
+    if (hasCashfreeApi && (order.cashfreeOrderId || order.provider === 'cashfree')) {
+      const cfOrderId = order.cashfreeOrderId || order.orderId;
+      const cfBase =
+        rzpCfg.cashfreeEnv === 'sandbox'
+          ? `https://sandbox.cashfree.com/pg/orders/${cfOrderId}`
+          : `https://api.cashfree.com/pg/orders/${cfOrderId}`;
+      try {
+        const cfResp = await request(cfBase, {
+          method: 'GET',
+          headers: {
+            'x-api-version': '2023-08-01',
+            'x-client-id': rzpCfg.cashfreeAppId,
+            'x-client-secret': rzpCfg.cashfreeSecretKey,
+          },
+        });
+        if (cfResp.statusCode === 200) {
+          const cfOrder = (await cfResp.body.json()) as any;
+          if (String(cfOrder?.order_status || '').toUpperCase() === 'PAID') {
+            let cfPayId = cfOrderId;
+            let cfUtr: string | undefined;
+            try {
+              const payResp = await request(`${cfBase}/payments`, {
+                method: 'GET',
+                headers: {
+                  'x-api-version': '2023-08-01',
+                  'x-client-id': rzpCfg.cashfreeAppId,
+                  'x-client-secret': rzpCfg.cashfreeSecretKey,
+                },
+              });
+              if (payResp.statusCode === 200) {
+                const pays = (await payResp.body.json()) as any[];
+                const paidTx = Array.isArray(pays)
+                  ? pays.find((p) => String(p?.payment_status || '').toUpperCase() === 'SUCCESS')
+                  : null;
+                if (paidTx) {
+                  cfPayId = String(paidTx.cf_payment_id || cfPayId);
+                  cfUtr = paidTx.bank_reference ? String(paidTx.bank_reference) : undefined;
+                }
+              }
+            } catch {}
+            await this.assertReferenceNotConsumed(cfPayId, orderId);
+            if (cfUtr) await this.assertReferenceNotConsumed(cfUtr, orderId);
+            return this.confirmVerifiedOrder({
+              orderId,
+              source: 'cashfree_api',
+              providerPaymentId: cfPayId,
+              utr: cfUtr,
+            });
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[Verify] Cashfree order lookup skipped for ${orderId}:`, err.message);
+      }
+    }
+
+    // 3. Not settled automatically yet -> record reference for continuous automated polling (no manual approval)
     if (ref && order.metadata?.utr !== ref) {
       order.metadata = {
         ...(order.metadata || {}),
@@ -397,39 +550,18 @@ export class PaymentVerificationService {
         utr: ref,
         status: 'pending_verification',
       });
-
-      const tgCfg = await SettingsService.getTelegramConfig();
-      if (tgCfg.adminChatId) {
-        await TelegramBotService.sendMessage(
-          tgCfg.adminChatId,
-          [
-            `⏳ <b>UPI UTR SUBMITTED (VERIFYING)</b>`,
-            `🧾 Order: <code>${order.orderId}</code>`,
-            `👤 Client: <b>${order.customerUsername || order.customerId || 'Web Checkout'}</b>`,
-            `💰 Expected: <b>${order.currency} ${order.amount}</b>`,
-            `🔗 UTR / Payment ID: <code>${ref}</code>`,
-          ].join('\n'),
-          {
-            inline_keyboard: [
-              [
-                { text: `✅ Approve ${order.currency} ${order.amount}`, callback_data: `approve_order:${order.orderId}` },
-                { text: '❌ Reject', callback_data: `reject_order:${order.orderId}` },
-              ],
-            ],
-          }
-        ).catch(() => {});
-      }
     }
 
     const hasBankBridge = Boolean(await BankCreditEvent.exists({}));
+    const hasAutoProvider = hasRazorpayApi || hasCashfreeApi || hasBankBridge;
     return {
       verified: false,
       status: 'pending_verification',
       order,
-      hasAutoProvider: hasRazorpayApi || hasBankBridge,
-      message: hasRazorpayApi
-        ? 'Payment not settled on Razorpay yet — keep this page open for auto-confirmation or re-check UTR in a few seconds.'
-        : 'UTR recorded & sent to Admin for confirmation (connect Razorpay API Keys or UPI Alert Webhook in System Settings for 0-sec automatic bank matching).',
+      hasAutoProvider,
+      message: hasAutoProvider
+        ? 'Waiting for automated gateway settlement — credits will activate automatically the moment payment completes.'
+        : 'Automated gateway not configured yet. Connect Razorpay API Keys, Cashfree PG Keys, or UPI Bank Alert Webhook in Admin → System → Integrations.',
     };
   }
 
@@ -452,13 +584,20 @@ export class PaymentVerificationService {
       this.pollingBusy = true;
       try {
         const rzpCfg = await SettingsService.getRazorpayConfig();
-        if (!rzpCfg.keyId || !rzpCfg.keySecret) return;
+        const hasRzp = Boolean(rzpCfg.keyId && rzpCfg.keySecret);
+        const hasCf = Boolean(rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey);
+        if (!hasRzp && !hasCf) return;
 
         const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
         const pendingOrders = await PaymentOrder.find({
           status: 'created',
           createdAt: { $gte: twoHoursAgo },
-          $or: [{ razorpayPaymentLinkId: { $exists: true, $ne: null } }, { 'metadata.utr': { $exists: true, $ne: null } }],
+          $or: [
+            { razorpayOrderId: { $exists: true, $ne: null } },
+            { razorpayPaymentLinkId: { $exists: true, $ne: null } },
+            { cashfreeOrderId: { $exists: true, $ne: null } },
+            { 'metadata.utr': { $exists: true, $ne: null } },
+          ],
         })
           .sort({ createdAt: -1 })
           .limit(10)

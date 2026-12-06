@@ -42,6 +42,12 @@ router.get('/integrations', requireSuperAdmin, async (_req, res, next) => {
         hasWebhookSecret: Boolean(rzp.webhookSecret),
         hasGenericWebhookSecret: Boolean(rzp.genericWebhookSecret),
       },
+      cashfree: {
+        configured: Boolean(rzp.cashfreeAppId && rzp.cashfreeSecretKey),
+        appIdMasked: mask(rzp.cashfreeAppId),
+        hasSecretKey: Boolean(rzp.cashfreeSecretKey),
+        env: rzp.cashfreeEnv,
+      },
     });
   } catch (err) {
     next(err);
@@ -50,7 +56,7 @@ router.get('/integrations', requireSuperAdmin, async (_req, res, next) => {
 
 router.put('/integrations', requireSuperAdmin, async (req: AuthenticatedAdminRequest, res, next) => {
   try {
-    const { telegram, razorpay } = req.body || {};
+    const { telegram, razorpay, cashfree } = req.body || {};
     const actor = req.admin!.username;
 
     if (telegram) {
@@ -91,6 +97,18 @@ router.put('/integrations', requireSuperAdmin, async (req: AuthenticatedAdminReq
       }
       if (typeof razorpay.upiPayeeName === 'string' && razorpay.upiPayeeName.trim()) {
         await SettingsService.setSecret('upi_payee_name', razorpay.upiPayeeName.trim(), 'Merchant UPI Payee Name', actor);
+      }
+    }
+
+    if (cashfree) {
+      if (typeof cashfree.appId === 'string' && cashfree.appId.trim()) {
+        await SettingsService.setSecret('cashfree_app_id', cashfree.appId.trim(), 'Cashfree PG App ID', actor);
+      }
+      if (typeof cashfree.secretKey === 'string' && cashfree.secretKey.trim()) {
+        await SettingsService.setSecret('cashfree_secret_key', cashfree.secretKey.trim(), 'Cashfree PG Secret Key', actor);
+      }
+      if (typeof cashfree.env === 'string' && (cashfree.env === 'production' || cashfree.env === 'sandbox')) {
+        await SettingsService.setSecret('cashfree_env', cashfree.env, 'Cashfree Environment', actor);
       }
     }
 

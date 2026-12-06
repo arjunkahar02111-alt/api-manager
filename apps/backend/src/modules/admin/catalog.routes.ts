@@ -2,10 +2,11 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requireAdminAuth, requireSuperAdmin, AuthenticatedAdminRequest } from '../../middleware/adminAuth.js';
 import { CatalogService } from '../../services/catalog.service.js';
+import { ApiValidationRunner } from '../../services/apiValidationRunner.js';
 import { ApiCatalog } from '../../database/models/index.js';
 import { safeRedisDel } from '../../services/redis.service.js';
-import { CreateApiCatalogSchema } from '@arjun/schemas';
-import { sendSuccess, encryptSecret, NotFoundError } from '@arjun/shared';
+import { CreateApiCatalogSchema, ValidateApiInputSchema } from '@arjun/schemas';
+import { sendSuccess, encryptSecret, NotFoundError, UniversalRequestAnalyzer, ValidationError } from '@arjun/shared';
 import importerRoutes from './importer.routes.js';
 
 const router = Router();
@@ -27,6 +28,78 @@ router.get('/', async (req, res, next) => {
   }
 });
 
+router.post('/diagnose', async (req: AuthenticatedAdminRequest, res, next) => {
+  try {
+    const body = req.body || {};
+    let analyzed: any = null;
+    let validationOpts: any;
+
+    if (typeof body.rawInput === 'string' && body.rawInput.trim()) {
+      analyzed = UniversalRequestAnalyzer.analyze(
+        body.rawInput.trim(),
+        body.inputType || 'auto',
+        body.sampleRequest
+      );
+
+      let authConfig = body.authConfig || analyzed.authConfig;
+      const secretVal =
+        body.credentialValue ||
+        authConfig?.credentialValue ||
+        analyzed.parameterMappings?.find((m: any) => m.isProviderCredential && m.staticValue)?.staticValue;
+
+      if (authConfig && secretVal) {
+        authConfig = {
+          ...authConfig,
+          encryptedCredential: encryptSecret(String(secretVal)),
+        };
+      }
+
+      validationOpts = {
+        name: body.name || analyzed.name,
+        upstreamBaseUrl: body.upstreamBaseUrl || analyzed.upstreamBaseUrl,
+        upstreamPath: body.upstreamPath ?? analyzed.upstreamPath,
+        method: body.method || analyzed.method,
+        authConfig,
+        parameterMappings: body.parameterMappings || analyzed.parameterMappings,
+        requestBodyType: body.requestBodyType || analyzed.requestBodyType,
+        sampleBody: body.sampleBody !== undefined ? body.sampleBody : analyzed.sampleBody,
+        sampleQueryParams: body.sampleQueryParams || analyzed.sampleQueryParams,
+        samplePathParams: body.samplePathParams,
+        sampleHeaders: body.sampleHeaders || analyzed.sampleHeaders,
+        timeoutMs: body.timeoutMs || 15000,
+      };
+    } else {
+      const validated = ValidateApiInputSchema.parse(body);
+      let authConfig = validated.authConfig;
+      if (authConfig?.credentialValue) {
+        authConfig = {
+          ...authConfig,
+          encryptedCredential: encryptSecret(authConfig.credentialValue),
+        };
+      }
+      validationOpts = {
+        name: validated.name,
+        upstreamBaseUrl: validated.upstreamBaseUrl,
+        upstreamPath: validated.upstreamPath,
+        method: validated.method,
+        authConfig,
+        parameterMappings: validated.parameterMappings as any,
+        requestBodyType: validated.requestBodyType,
+        sampleBody: validated.sampleBody,
+        sampleQueryParams: validated.sampleQueryParams,
+        samplePathParams: validated.samplePathParams,
+        sampleHeaders: validated.sampleHeaders,
+        timeoutMs: validated.timeoutMs,
+      };
+    }
+
+    const report = await ApiValidationRunner.runValidation(validationOpts);
+    return sendSuccess(res, { analyzed, report }, 'API diagnosis & live test completed');
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/auto-connect', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const targetUrl = (req.body.targetUrl || req.body.url || '').trim();
@@ -35,6 +108,37 @@ router.post('/auto-connect', async (req: AuthenticatedAdminRequest, res, next) =
     if (!targetUrl || typeof targetUrl !== 'string') {
       return res.status(400).json({ success: false, error: { message: 'Target API URL is required' } });
     }
+
+    let validationReport = req.body.validationReport;
+    if (req.body.requireLiveTest) {
+      const analyzed = UniversalRequestAnalyzer.analyze(targetUrl);
+      let authConfig = analyzed.authConfig;
+      const secretVal = analyzed.parameterMappings?.find((m: any) => m.isProviderCredential && m.staticValue)?.staticValue;
+      if (authConfig && secretVal) {
+        authConfig = { ...authConfig, encryptedCredential: encryptSecret(String(secretVal)) };
+      }
+      validationReport = await ApiValidationRunner.runValidation({
+        name: name || analyzed.name,
+        upstreamBaseUrl: analyzed.upstreamBaseUrl,
+        upstreamPath: analyzed.upstreamPath,
+        method: req.body.method || analyzed.method,
+        authConfig,
+        parameterMappings: analyzed.parameterMappings,
+        requestBodyType: analyzed.requestBodyType,
+        sampleBody: req.body.sampleBody !== undefined ? req.body.sampleBody : analyzed.sampleBody,
+        sampleQueryParams: req.body.sampleQueryParams || analyzed.sampleQueryParams,
+        samplePathParams: req.body.samplePathParams,
+        sampleHeaders: req.body.sampleHeaders || analyzed.sampleHeaders,
+        timeoutMs: 15000,
+      });
+      if (validationReport.status !== 'PASS') {
+        throw new ValidationError(
+          validationReport.diagnosisSummary || 'Live API test failed. Only verified APIs with passing output can be deployed.',
+          validationReport
+        );
+      }
+    }
+
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const api = await CatalogService.autoConnectApi(
       targetUrl,
@@ -42,7 +146,8 @@ router.post('/auto-connect', async (req: AuthenticatedAdminRequest, res, next) =
       category,
       req.admin!.id,
       req.admin!.username,
-      clientIp
+      clientIp,
+      validationReport
     );
     return sendSuccess(res, api, 'API auto-connected and deployed to gateway successfully', 201);
   } catch (err) {
@@ -53,6 +158,27 @@ router.post('/auto-connect', async (req: AuthenticatedAdminRequest, res, next) =
 router.post('/', async (req: AuthenticatedAdminRequest, res, next) => {
   try {
     const validated = CreateApiCatalogSchema.parse(req.body);
+    if (validated.requireLiveTest) {
+      const report = await ApiValidationRunner.runValidation({
+        name: validated.name,
+        upstreamBaseUrl: validated.upstreamBaseUrl,
+        upstreamPath: validated.upstreamPath,
+        method: validated.allowedMethods[0] || 'GET',
+        authConfig: validated.authConfig as any,
+        parameterMappings: (validated.parameterMappings as any) || [],
+        requestBodyType: validated.requestBodyType,
+        timeoutMs: validated.timeoutMs,
+      });
+      if (report.status !== 'PASS') {
+        throw new ValidationError(
+          report.diagnosisSummary || 'Live upstream connectivity test failed. Fix configuration and re-test before creating API.',
+          report
+        );
+      }
+      (validated as any).validationStatus = 'PASS';
+      (validated as any).lastValidationReport = report;
+      (validated as any).sampleResponse = report.sampleResponseSnippet;
+    }
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const api = await CatalogService.createApi(validated, req.admin!.id, req.admin!.username, clientIp);
     return sendSuccess(res, api, 'API catalog endpoint created', 201);

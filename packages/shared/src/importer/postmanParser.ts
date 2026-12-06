@@ -9,7 +9,7 @@ export interface PostmanEndpoint {
   headers: Record<string, string>;
   queryParams: Record<string, string>;
   body?: string;
-  bodyType: 'none' | 'json' | 'form-urlencoded' | 'raw';
+  bodyType: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'raw';
 }
 
 export interface ParsedPostman {
@@ -63,6 +63,25 @@ export function parsePostmanCollection(collectionJsonOrString: string | Record<s
           }
         }
 
+        if (req.auth) {
+          if (req.auth.type === 'bearer' && Array.isArray(req.auth.bearer)) {
+            const tok = req.auth.bearer.find((b: any) => b.key === 'token')?.value;
+            if (tok) headers['authorization'] = `Bearer ${tok}`;
+          } else if (req.auth.type === 'apikey' && Array.isArray(req.auth.apikey)) {
+            const keyName = req.auth.apikey.find((b: any) => b.key === 'key')?.value || 'x-api-key';
+            const keyVal = req.auth.apikey.find((b: any) => b.key === 'value')?.value || '';
+            const keyIn = req.auth.apikey.find((b: any) => b.key === 'in')?.value || 'header';
+            if (keyVal) {
+              if (keyIn === 'query') queryParams[keyName] = keyVal;
+              else headers[String(keyName).toLowerCase()] = keyVal;
+            }
+          } else if (req.auth.type === 'basic' && Array.isArray(req.auth.basic)) {
+            const u = req.auth.basic.find((b: any) => b.key === 'username')?.value || '';
+            const p = req.auth.basic.find((b: any) => b.key === 'password')?.value || '';
+            if (u || p) headers['authorization'] = `Basic ${Buffer.from(`${u}:${p}`).toString('base64')}`;
+          }
+        }
+
         let body = '';
         let bodyType: PostmanEndpoint['bodyType'] = 'none';
 
@@ -75,6 +94,13 @@ export function parsePostmanCollection(collectionJsonOrString: string | Record<s
             bodyType = 'form-urlencoded';
             const params = new URLSearchParams();
             for (const p of req.body.urlencoded) {
+              if (p.key && !p.disabled) params.append(p.key, p.value || '');
+            }
+            body = params.toString();
+          } else if (mode === 'formdata' && Array.isArray(req.body.formdata)) {
+            bodyType = 'multipart';
+            const params = new URLSearchParams();
+            for (const p of req.body.formdata) {
               if (p.key && !p.disabled) params.append(p.key, p.value || '');
             }
             body = params.toString();

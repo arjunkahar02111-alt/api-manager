@@ -62,8 +62,10 @@ export class BillingService {
     }
 
     const creditsGranted =
-      params.type !== 'debit' && resolvedCost && resolvedCost > 0
-        ? Math.floor(Math.abs(params.amount) / resolvedCost)
+      params.type !== 'debit'
+        ? resolvedCost && resolvedCost > 0
+          ? Math.floor(Math.abs(params.amount) / resolvedCost)
+          : Math.floor(Math.abs(params.amount))
         : undefined;
 
     const delta = params.type === 'debit' ? -Math.abs(params.amount) : Math.abs(params.amount);
@@ -73,9 +75,23 @@ export class BillingService {
       throw new ValidationError('Insufficient wallet balance for debit');
     }
 
+    const currentCredits = Number((customer as any).credits ?? Math.floor(currentBal));
+    const creditsDelta =
+      params.type === 'debit'
+        ? -(resolvedCost && resolvedCost > 0 ? Math.max(1, Math.floor(Math.abs(params.amount) / resolvedCost)) : Math.floor(Math.abs(params.amount)))
+        : (creditsGranted ?? 0);
+    const nextCredits = Math.max(0, currentCredits + creditsDelta);
+
     customer.walletBalance = nextBal;
-    if (params.type !== 'debit' && params.enablePaidMode !== false && (!customer.billingMode || customer.billingMode === 'quota')) {
-      customer.billingMode = 'hybrid';
+    (customer as any).credits = nextCredits;
+    if (params.type !== 'debit' && params.enablePaidMode !== false) {
+      if (!customer.billingMode || customer.billingMode === 'quota') {
+        customer.billingMode = 'hybrid';
+      }
+      // Keep API token quotas aligned with unified paid credits so limits never block paid hits
+      if (nextCredits > (customer.dailyRequestLimit || 0)) customer.dailyRequestLimit = nextCredits;
+      if (nextCredits > (customer.monthlyRequestLimit || 0)) customer.monthlyRequestLimit = nextCredits;
+      if (nextCredits > (customer.lifetimeRequestLimit || 0)) customer.lifetimeRequestLimit = nextCredits;
     }
     await customer.save();
     await this.invalidateCustomerKeyCache(customer._id.toString());
@@ -83,7 +99,9 @@ export class BillingService {
     const enrichedDesc =
       creditsGranted !== undefined && resolvedCost
         ? `${params.description} (${creditsGranted} credits @ ${customer.currency || 'INR'} ${resolvedCost}/hit${apiSlug ? ` for ${apiSlug}` : ''})`
-        : params.description;
+        : creditsGranted !== undefined
+          ? `${params.description} (+${creditsGranted} API credits)`
+          : params.description;
 
     const tx = await WalletTransaction.create({
       customerId: customer._id.toString(),
@@ -104,9 +122,10 @@ export class BillingService {
       customerId: customer._id.toString(),
       action: 'wallet_updated',
       walletBalance: nextBal,
+      credits: nextCredits,
     });
 
-    return { customer, transaction: tx, creditsGranted, costPerHit: resolvedCost, apiSlug };
+    return { customer, transaction: tx, creditsGranted, credits: nextCredits, costPerHit: resolvedCost, apiSlug };
   }
 
   static async listTransactions(customerId?: string, limit = 50) {
@@ -136,25 +155,52 @@ export class BillingService {
     const rzpCfg = await SettingsService.getRazorpayConfig();
 
     let paymentLinkUrl = '';
+    let razorpayOrderId: string | undefined;
     let razorpayPaymentLinkId: string | undefined;
+    let cashfreeOrderId: string | undefined;
+    let cashfreePaymentSessionId: string | undefined;
     let upiUri: string | undefined;
-    let provider: 'razorpay' | 'razorpay_me' | 'generic_webhook' = 'generic_webhook';
+    let provider: 'razorpay' | 'razorpay_me' | 'cashfree' | 'generic_webhook' = 'generic_webhook';
 
     if (rzpCfg.upiVpa && currency === 'INR') {
       upiUri = this.buildUpiUri(rzpCfg.upiVpa, rzpCfg.upiPayeeName, params.amount, orderId);
     }
 
     if (rzpCfg.keyId && rzpCfg.keySecret) {
+      const auth = Buffer.from(`${rzpCfg.keyId}:${rzpCfg.keySecret}`).toString('base64');
       try {
-        const auth = Buffer.from(`${rzpCfg.keyId}:${rzpCfg.keySecret}`).toString('base64');
+        // 1a. Create Razorpay Order for native in-page Checkout + instant HMAC auto-verification
+        const ordResp = await request('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+          body: JSON.stringify({
+            amount: Math.round(params.amount * 100),
+            currency,
+            receipt: orderId,
+            notes: {
+              karvion_order_id: orderId,
+              customer_id: params.customerId || '',
+              customer_username: params.customerUsername || '',
+              purpose: params.purpose,
+            },
+          }),
+        });
+        const ordData = (await ordResp.body.json()) as any;
+        if (ordResp.statusCode >= 200 && ordResp.statusCode < 300 && ordData?.id) {
+          razorpayOrderId = ordData.id;
+          provider = 'razorpay';
+        }
+      } catch (err: any) {
+        console.warn('[BillingService] Razorpay order creation failed:', err.message);
+      }
+
+      try {
+        // 1b. Also generate Razorpay Payment Link as secondary shareable checkout URL
         const resp = await request('https://api.razorpay.com/v1/payment_links', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Basic ${auth}`,
-          },
+          headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
           body: JSON.stringify({
-            amount: Math.round(params.amount * 100), // paise / cents
+            amount: Math.round(params.amount * 100),
             currency,
             description: `Karvion API Manager - ${params.purpose}`,
             reference_id: orderId,
@@ -173,11 +219,50 @@ export class BillingService {
           provider = 'razorpay';
         }
       } catch (err: any) {
-        console.warn('[BillingService] Razorpay link generation failed, falling back to razorpay.me link:', err.message);
+        console.warn('[BillingService] Razorpay link generation failed:', err.message);
+      }
+    } else if (rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey) {
+      // 2. Cashfree PG Orders API v2023-08-01 (instant automated UPI/Checkout)
+      const cfBase =
+        rzpCfg.cashfreeEnv === 'sandbox' ? 'https://sandbox.cashfree.com/pg/orders' : 'https://api.cashfree.com/pg/orders';
+      try {
+        const cfResp = await request(cfBase, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-version': '2023-08-01',
+            'x-client-id': rzpCfg.cashfreeAppId,
+            'x-client-secret': rzpCfg.cashfreeSecretKey,
+          },
+          body: JSON.stringify({
+            order_id: orderId,
+            order_amount: Number(params.amount),
+            order_currency: currency,
+            customer_details: {
+              customer_id: params.customerId || orderId,
+              customer_name: params.customerUsername || 'Karvion Developer',
+              customer_email: `${params.customerUsername || 'client'}@karviontechnologies.in`,
+              customer_phone: '9999999999',
+            },
+            order_meta: {
+              return_url: `https://api.karviontechnologies.in/pay/${orderId}?check=1`,
+            },
+            order_note: `Karvion API Credits (${params.purpose})`,
+          }),
+        });
+        const cfData = (await cfResp.body.json()) as any;
+        if (cfResp.statusCode >= 200 && cfResp.statusCode < 300 && cfData?.payment_session_id) {
+          cashfreeOrderId = cfData.order_id || orderId;
+          cashfreePaymentSessionId = cfData.payment_session_id;
+          paymentLinkUrl = cfData.payments?.url || cfData.payment_link || undefined;
+          provider = 'cashfree';
+        }
+      } catch (err: any) {
+        console.warn('[BillingService] Cashfree order creation failed:', err.message);
       }
     }
 
-    if (!paymentLinkUrl && rzpCfg.razorpayMeUrl) {
+    if (!paymentLinkUrl && rzpCfg.razorpayMeUrl && provider === 'generic_webhook') {
       const base = rzpCfg.razorpayMeUrl.trim().replace(/\/+$/, '');
       const normalized = base.startsWith('http://') || base.startsWith('https://') ? base : `https://${base}`;
       paymentLinkUrl = normalized;
@@ -196,7 +281,10 @@ export class BillingService {
       extendDays: params.extendDays || 30,
       paymentLinkUrl: paymentLinkUrl || undefined,
       upiUri,
+      razorpayOrderId,
       razorpayPaymentLinkId,
+      cashfreeOrderId,
+      cashfreePaymentSessionId,
       metadata: params.metadata,
       status: 'created',
       createdBy,
@@ -219,17 +307,22 @@ export class BillingService {
     if (order.purpose === 'new_key_provision' && !targetCustomerId) {
       const uname = (order.customerUsername || `client_${crypto.randomBytes(3).toString('hex')}`).toLowerCase();
       const { rawKey, keyPrefix, keyHash } = generateApiKey();
+      const effectiveCost = calcOpts?.costPerHit || order.metadata?.costPerHit;
+      creditsGranted =
+        effectiveCost && effectiveCost > 0 ? Math.floor(order.amount / effectiveCost) : Math.floor(order.amount);
+      const initialLimit = Math.max(5000, creditsGranted);
       const created = await Customer.create({
         username: uname,
         fullName: uname,
         email: `${uname}@karviontechnologies.in`,
         status: 'active',
-        dailyRequestLimit: 5000,
-        monthlyRequestLimit: 150000,
-        lifetimeRequestLimit: 1000000,
+        dailyRequestLimit: initialLimit,
+        monthlyRequestLimit: Math.max(150000, creditsGranted),
+        lifetimeRequestLimit: Math.max(1000000, creditsGranted),
         expiresAt: new Date(Date.now() + (order.extendDays || 30) * 86400000),
         walletBalance: order.amount,
-        billingMode: 'hybrid',
+        credits: creditsGranted,
+        billingMode: 'wallet',
         currency: order.currency,
         telegramChatId: order.metadata?.telegramChatId ? String(order.metadata.telegramChatId) : undefined,
         createdBy: sourceLabel,
@@ -245,17 +338,13 @@ export class BillingService {
       await order.save();
       provisionedKey = rawKey;
       walletBalance = created.walletBalance;
-      const effectiveCost = calcOpts?.costPerHit || order.metadata?.costPerHit;
-      if (effectiveCost && effectiveCost > 0) {
-        creditsGranted = Math.floor(order.amount / effectiveCost);
-      }
       await WalletTransaction.create({
         customerId: created._id.toString(),
         type: 'razorpay_topup',
         amount: order.amount,
         balanceAfter: order.amount,
         currency: order.currency,
-        description: `Initial balance from ${order.orderId}${creditsGranted ? ` (${creditsGranted} credits)` : ''}`,
+        description: `Initial credit balance from ${order.orderId} (+${creditsGranted} API credits)`,
         referenceId: providerPaymentId || order.orderId,
         apiId: calcOpts?.apiId || order.metadata?.apiId,
         costPerHit: effectiveCost,
@@ -340,16 +429,17 @@ export class BillingService {
     if (overrideAmount !== undefined && overrideAmount > 0) {
       order.amount = overrideAmount;
     }
+    const effectiveSource = calcOpts?.verificationSource || `auto:${approvedBy}`;
     order.status = 'paid';
     order.paidAt = new Date();
-    order.verificationSource = calcOpts?.verificationSource || `admin:${approvedBy}`;
+    order.verificationSource = effectiveSource;
     if (referenceId) order.providerPaymentId = referenceId;
     if (calcOpts?.apiId || calcOpts?.costPerHit) {
       order.metadata = { ...(order.metadata || {}), ...(calcOpts.apiId ? { apiId: calcOpts.apiId } : {}), ...(calcOpts.costPerHit ? { costPerHit: calcOpts.costPerHit } : {}) };
     }
     await order.save();
 
-    const fulfilled = await this.fulfillPaidOrder(order, `admin:${approvedBy}`, referenceId, calcOpts);
+    const fulfilled = await this.fulfillPaidOrder(order, effectiveSource, referenceId, calcOpts);
     return { alreadyProcessed: false, ...fulfilled };
   }
 
@@ -366,10 +456,11 @@ export class BillingService {
   }
 
   static async processPaymentWebhook(
-    provider: 'razorpay' | 'generic',
+    provider: 'razorpay' | 'cashfree' | 'generic',
     rawBody: string,
     payload: any,
-    signatureHeader?: string
+    signatureHeader?: string,
+    timestampHeader?: string
   ) {
     const cfg = await SettingsService.getRazorpayConfig();
 
@@ -381,6 +472,16 @@ export class BillingService {
           .digest('hex');
         if (!signatureHeader || !timingSafeCompare(expected, signatureHeader)) {
           throw new UnauthorizedError('Invalid Razorpay webhook signature', 'INVALID_WEBHOOK_SIGNATURE');
+        }
+      }
+    } else if (provider === 'cashfree') {
+      if (cfg.cashfreeSecretKey) {
+        const expected = crypto
+          .createHmac('sha256', cfg.cashfreeSecretKey)
+          .update(`${timestampHeader || ''}${rawBody}`)
+          .digest('base64');
+        if (!signatureHeader || !timingSafeCompare(expected, signatureHeader)) {
+          throw new UnauthorizedError('Invalid Cashfree webhook signature', 'INVALID_WEBHOOK_SIGNATURE');
         }
       }
     } else {
@@ -395,7 +496,7 @@ export class BillingService {
       }
     }
 
-    // Extract normalized order/payment info from Razorpay or Generic payload
+    // Extract normalized order/payment info from Razorpay, Cashfree, or Generic payload
     let orderId = payload?.orderId || payload?.reference_id;
     let providerPaymentId = payload?.paymentId || payload?.transactionId;
     let utr = payload?.utr ? String(payload.utr).trim() : undefined;
@@ -415,6 +516,17 @@ export class BillingService {
       customerId = notes.customer_id || customerId;
       customerUsername = notes.customer_username || customerUsername;
       purpose = notes.purpose || purpose;
+    } else if (provider === 'cashfree') {
+      const cfOrder = payload?.data?.order || {};
+      const cfPayment = payload?.data?.payment || {};
+      const paymentStatus = String(cfPayment?.payment_status || '').toUpperCase();
+      if (paymentStatus && paymentStatus !== 'SUCCESS') {
+        return { alreadyProcessed: true, ignored: true, status: paymentStatus };
+      }
+      orderId = cfOrder.order_id || orderId;
+      providerPaymentId = cfPayment.cf_payment_id ? String(cfPayment.cf_payment_id) : providerPaymentId;
+      utr = cfPayment.bank_reference ? String(cfPayment.bank_reference).trim() : utr;
+      if (cfOrder.order_amount) amount = Number(cfOrder.order_amount);
     }
 
     let order = orderId ? await PaymentOrder.findOne({ orderId }) : null;
@@ -428,7 +540,7 @@ export class BillingService {
     if (!order) {
       order = await PaymentOrder.create({
         orderId: orderId || `wh_${crypto.randomBytes(6).toString('hex')}`,
-        provider: provider === 'razorpay' ? 'razorpay' : 'generic_webhook',
+        provider: provider === 'razorpay' ? 'razorpay' : provider === 'cashfree' ? 'cashfree' : 'generic_webhook',
         customerId,
         customerUsername,
         amount: amount || 0,

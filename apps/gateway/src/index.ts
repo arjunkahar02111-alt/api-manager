@@ -349,15 +349,32 @@ app.all('/v1*', async (req, res) => {
       }));
     }
 
-    const quotaResult = await quotaEngine.checkAndReserve({
-      customerId: customer.customerId,
-      apiId: route.id,
-      dailyLimit: customer.dailyRequestLimit,
-      monthlyLimit: customer.monthlyRequestLimit,
-      lifetimeLimit: customer.lifetimeRequestLimit,
-      concurrencyLimit: customer.maxConcurrentRequests,
-      bandwidthLimitBytes: customer.maxBandwidthBytes,
-    });
+    const callPrice = Number(route.pricePerCall || 0);
+    const isWalletMode = !customer.isSandbox && customer.billingMode === 'wallet';
+    const isCreditTracked =
+      !customer.isSandbox &&
+      (customer.billingMode === 'wallet' ||
+        (customer.billingMode === 'hybrid' && (callPrice > 0 || (customer.credits ?? 0) > 0)));
+
+    const quotaResult = isWalletMode
+      ? {
+          allowed: true,
+          dailyLimit: Math.max(1, customer.credits ?? Math.floor(customer.walletBalance ?? 0)),
+          dailyUsed: 0,
+          remainingDaily: Math.max(0, customer.credits ?? Math.floor(customer.walletBalance ?? 0)),
+          code: undefined as string | undefined,
+          message: undefined as string | undefined,
+          usage: undefined as any,
+        }
+      : await quotaEngine.checkAndReserve({
+          customerId: customer.customerId,
+          apiId: route.id,
+          dailyLimit: customer.dailyRequestLimit,
+          monthlyLimit: customer.monthlyRequestLimit,
+          lifetimeLimit: customer.lifetimeRequestLimit,
+          concurrencyLimit: customer.maxConcurrentRequests,
+          bandwidthLimitBytes: customer.maxBandwidthBytes,
+        });
 
     if (!quotaResult.allowed) {
       statusCode = 429;
@@ -383,48 +400,54 @@ app.all('/v1*', async (req, res) => {
       }));
     }
 
-    res.setHeader('X-RateLimit-Limit', (quotaResult.dailyLimit || customer.dailyRequestLimit).toString());
-    res.setHeader('X-RateLimit-Remaining', (quotaResult.remainingDaily ?? 0).toString());
+    const availableCredits =
+      callPrice > 0
+        ? Math.floor((customer.walletBalance ?? 0) / callPrice)
+        : Math.max(0, Number(customer.credits ?? Math.floor(customer.walletBalance ?? 0)));
 
-    const callPrice = Number(route.pricePerCall || 0);
-    const isWalletCharged = !customer.isSandbox && (customer.billingMode === 'wallet' || customer.billingMode === 'hybrid') && callPrice > 0;
-    if (isWalletCharged) {
-      if ((customer.walletBalance ?? 0) < callPrice) {
-        statusCode = 402;
-        errorCode = 'INSUFFICIENT_WALLET_BALANCE';
-        const payUrl = process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar';
-        const checkoutUrl = 'https://api.karviontechnologies.in/pay';
-        const botUrl = 'https://t.me/Apimanagerarjunbot?start=topup';
-        return res.status(402).json(buildGatewayErrorResponse({
-          code: 'INSUFFICIENT_WALLET_BALANCE',
-          message: `Insufficient wallet balance (${customer.currency} ${customer.walletBalance}). Required per hit: ${customer.currency} ${callPrice}. Pay & instant-verify at ${checkoutUrl} or ${payUrl} or Telegram ${botUrl}`,
-          developerTag: customer.developerTag,
-          reqLeft: 0,
-          reqTotal: customer.dailyRequestLimit,
-          expiresAt: customer.expiresAt,
-          announcement: matchedAnnouncement || undefined,
-          durationMs: Date.now() - start,
-          extra: {
-            wallet_balance: customer.walletBalance ?? 0,
-            cost_per_hit: callPrice,
-            currency: customer.currency || 'INR',
-            instant_checkout_url: checkoutUrl,
-            payment_url: payUrl,
-            telegram_bot: botUrl,
-          },
-        }));
-      }
+    if (isCreditTracked && availableCredits < 1) {
+      if (!isWalletMode) await quotaEngine.releaseConcurrency(customer.customerId).catch(() => {});
+      statusCode = 402;
+      errorCode = 'INSUFFICIENT_WALLET_BALANCE';
+      const payUrl = process.env.RAZORPAY_ME_URL || 'https://razorpay.me/@arjunkahar';
+      const checkoutUrl = 'https://api.karviontechnologies.in/pay';
+      const botUrl = 'https://t.me/Apimanagerarjunbot?start=topup';
+      return res.status(402).json(buildGatewayErrorResponse({
+        code: 'INSUFFICIENT_WALLET_BALANCE',
+        message: `Insufficient API credits (${availableCredits} left, balance ${customer.currency} ${customer.walletBalance}). Auto-topup at ${checkoutUrl} or Telegram ${botUrl}`,
+        developerTag: customer.developerTag,
+        reqLeft: 0,
+        reqTotal: customer.dailyRequestLimit,
+        expiresAt: customer.expiresAt,
+        announcement: matchedAnnouncement || undefined,
+        durationMs: Date.now() - start,
+        extra: {
+          credits_remaining: 0,
+          wallet_balance: customer.walletBalance ?? 0,
+          cost_per_hit: callPrice || 1,
+          currency: customer.currency || 'INR',
+          instant_checkout_url: checkoutUrl,
+          payment_url: payUrl,
+          telegram_bot: botUrl,
+        },
+      }));
     }
 
-    const effectiveReqLeft = isWalletCharged
-      ? Math.max(0, Math.floor((customer.walletBalance ?? 0) / callPrice) - 1)
+    const effectiveReqLeft = isCreditTracked
+      ? Math.max(0, availableCredits - 1)
       : quotaResult.remainingDaily !== undefined
         ? quotaResult.remainingDaily
         : Math.max(0, customer.dailyRequestLimit - (quotaResult.dailyUsed || 0));
 
-    const effectiveReqTotal = isWalletCharged
-      ? Math.max(effectiveReqLeft + 1, Math.floor((customer.walletBalance ?? 0) / callPrice))
+    const effectiveReqTotal = isCreditTracked
+      ? Math.max(availableCredits, 1)
       : quotaResult.dailyLimit || customer.dailyRequestLimit || 5000;
+
+    res.setHeader('X-RateLimit-Limit', String(effectiveReqTotal));
+    res.setHeader('X-RateLimit-Remaining', String(effectiveReqLeft));
+    if (isCreditTracked) {
+      res.setHeader('X-Credits-Remaining', String(effectiveReqLeft));
+    }
 
     let proxyResult;
     try {
@@ -450,29 +473,36 @@ app.all('/v1*', async (req, res) => {
       responseBytes = proxyResult.responseBytes;
       upstreamStatus = proxyResult.upstreamStatus;
 
-      // Wallet pay-per-call deduction strictly on successful upstream responses
-      if (isWalletCharged && statusCode >= 200 && statusCode < 400) {
+      // Unified Credit & Wallet deduction on successful upstream responses (1 API hit = 1 credit/token)
+      if (isCreditTracked && statusCode >= 200 && statusCode < 400) {
         const db = mongoose.connection.db;
         if (db) {
+          const hitCost = callPrice > 0 ? callPrice : 1;
+          const filter =
+            callPrice > 0
+              ? { _id: new mongoose.Types.ObjectId(customer.customerId), walletBalance: { $gte: callPrice } }
+              : { _id: new mongoose.Types.ObjectId(customer.customerId), credits: { $gte: 1 } };
           const updated = await db.collection('customers').findOneAndUpdate(
-            { _id: new mongoose.Types.ObjectId(customer.customerId), walletBalance: { $gte: callPrice } },
-            { $inc: { walletBalance: -callPrice } },
+            filter,
+            { $inc: { walletBalance: -hitCost, credits: -1 } },
             { returnDocument: 'after' }
           );
           if (updated) {
-            const newBal = Number(updated.walletBalance ?? 0);
+            const newBal = Math.max(0, Number(updated.walletBalance ?? 0));
+            const newCredits = Math.max(0, Number(updated.credits ?? Math.floor(newBal / hitCost)));
             res.setHeader('X-Wallet-Balance', String(newBal));
-            res.setHeader('X-Cost-Per-Hit', String(callPrice));
+            res.setHeader('X-Credits-Remaining', String(newCredits));
+            res.setHeader('X-Cost-Per-Hit', String(hitCost));
             await db.collection('wallet_transactions').insertOne({
               customerId: customer.customerId,
               type: 'debit',
-              amount: callPrice,
+              amount: hitCost,
               balanceAfter: newBal,
               currency: customer.currency || 'INR',
-              description: `API call charge: ${route.slug} (${customer.currency || 'INR'} ${callPrice}/hit)`,
+              description: `API credit used: ${route.slug} (-1 credit / ${customer.currency || 'INR'} ${hitCost})`,
               apiId: route.id,
               apiSlug: route.slug,
-              costPerHit: callPrice,
+              costPerHit: hitCost,
               creditsGranted: -1,
               createdBy: 'gateway',
               createdAt: new Date(),
@@ -483,7 +513,9 @@ app.all('/v1*', async (req, res) => {
         }
       }
     } finally {
-      await quotaEngine.releaseConcurrency(customer.customerId);
+      if (!isWalletMode) {
+        await quotaEngine.releaseConcurrency(customer.customerId);
+      }
       const totalBytes = requestBytes + responseBytes;
       if (totalBytes > 0) {
         await quotaEngine.recordBandwidth(customer.customerId, totalBytes);

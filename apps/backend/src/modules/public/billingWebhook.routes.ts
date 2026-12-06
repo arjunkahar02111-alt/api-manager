@@ -27,6 +27,27 @@ router.post('/razorpay', async (req: any, res, next) => {
   }
 });
 
+router.post('/cashfree', async (req: any, res, next) => {
+  try {
+    const signature = req.headers['x-webhook-signature'] as string | undefined;
+    const timestamp = req.headers['x-webhook-timestamp'] as string | undefined;
+    const rawBody = req.rawBody || JSON.stringify(req.body || {});
+    const result = await BillingService.processPaymentWebhook('cashfree', rawBody, req.body, signature, timestamp);
+    if (!result.alreadyProcessed && result.order) {
+      await TelegramBotService.notifyOrderFulfilled(result as any).catch(() => {});
+      await PaymentVerificationService.notifyAdminInstantSuccess(
+        result.order,
+        'webhook:cashfree',
+        (result as any).creditsGranted,
+        result.order.utr || result.order.providerPaymentId
+      );
+    }
+    return sendSuccess(res, result, 'Cashfree webhook processed');
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/generic', async (req: any, res, next) => {
   try {
     const signature = req.headers['x-karvion-signature'] as string | undefined;

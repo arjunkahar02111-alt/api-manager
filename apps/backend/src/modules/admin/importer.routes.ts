@@ -13,6 +13,7 @@ import {
   NotFoundError,
   ConflictError,
   ResponseCacheManager,
+  ValidationError,
 } from '@arjun/shared';
 import { ApiCatalog } from '../../database/models/index.js';
 import { ApiValidationRunner } from '../../services/apiValidationRunner.js';
@@ -68,6 +69,7 @@ router.post('/validate', async (req, res, next) => {
       requestBodyType: validated.requestBodyType,
       sampleBody: validated.sampleBody,
       sampleQueryParams: validated.sampleQueryParams,
+      samplePathParams: validated.samplePathParams,
       sampleHeaders: validated.sampleHeaders,
       timeoutMs: validated.timeoutMs,
     });
@@ -113,6 +115,19 @@ router.post('/publish', async (req: AuthenticatedAdminRequest, res, next) => {
       };
     }
 
+    // Enforce live test verification when required by UI
+    let validationStatus: any = 'NOT_TESTED';
+    let lastValidationReport: any = validated.validationReport;
+    if (validated.requireLiveTest) {
+      const reportStatus = (validated.validationReport as any)?.status;
+      if (reportStatus !== 'PASS') {
+        throw new ValidationError(
+          'Pre-flight live API test must PASS and produce real testing output before publishing.'
+        );
+      }
+      validationStatus = 'PASS';
+    }
+
     const newApi = await ApiCatalog.create({
       name: validated.name,
       slug,
@@ -133,6 +148,9 @@ router.post('/publish', async (req: AuthenticatedAdminRequest, res, next) => {
       originalCurl: validated.originalCurl,
       sampleRequest: validated.sampleRequest,
       sampleResponse: validated.sampleResponse,
+      pricePerCall: validated.pricePerCall || 0,
+      validationStatus,
+      lastValidationReport,
       status: 'active',
       allowedPlans: validated.allowedPlans || ['*'],
     });

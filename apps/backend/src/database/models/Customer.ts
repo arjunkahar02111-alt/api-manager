@@ -47,6 +47,7 @@ const CustomerSchema = new Schema<CustomerDocument>(
     developerTag: { type: String, default: 'arjunkahar', trim: true },
     resellerId: { type: String, index: true },
     walletBalance: { type: Number, default: 0 },
+    credits: { type: Number, default: 0 },
     billingMode: { type: String, enum: ['quota', 'wallet', 'hybrid'], default: 'quota' },
     sandboxKeyHash: { type: String, index: true, sparse: true },
     sandboxKeyPrefix: { type: String },

@@ -198,7 +198,8 @@ export class CatalogService {
     customCategory?: string,
     adminId = 'admin',
     adminUsername = 'admin',
-    sourceIp = '127.0.0.1'
+    sourceIp = '127.0.0.1',
+    validationReport?: any
   ) {
     const rawInput = targetUrl.trim();
     if (!rawInput) {
@@ -277,6 +278,13 @@ export class CatalogService {
       },
       cachePolicy: { enabled: true, ttlSeconds: 60, cacheMethods: ['GET'], respectUpstreamCacheControl: true },
       responseEnvelope: 'wrap',
+      ...(validationReport
+        ? {
+            validationStatus: validationReport.status || 'PASS',
+            lastValidationReport: validationReport,
+            sampleResponse: validationReport.sampleResponseSnippet,
+          }
+        : {}),
     });
 
     const redis = getRedisClient();

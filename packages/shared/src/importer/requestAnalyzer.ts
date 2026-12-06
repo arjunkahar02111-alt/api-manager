@@ -75,7 +75,7 @@ export interface AnalyzedApiResult {
   method: string;
   upstreamBaseUrl: string;
   upstreamPath: string;
-  requestBodyType: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'text' | 'xml';
+  requestBodyType: 'none' | 'json' | 'form-urlencoded' | 'multipart' | 'text' | 'xml' | 'raw' | 'binary' | 'graphql';
   parameterDefinitions: ParameterDefinition[];
   parameterMappings: ParameterMapping[];
   authConfig: ProviderAuthConfig;
@@ -189,6 +189,29 @@ export class UniversalRequestAnalyzer {
     const parameterDefinitions: ParameterDefinition[] = [];
     const parameterMappings: ParameterMapping[] = [];
     let detectedAuthConfig: ProviderAuthConfig = { type: 'none' };
+
+    // Analyze Path Parameters ({id} or :id placeholders)
+    const pathMatches = Array.from(upstreamPath.matchAll(/\{([^}]+)\}|:([a-zA-Z0-9_]+)/g));
+    for (const m of pathMatches) {
+      const pName = (m[1] || m[2] || '').trim();
+      if (pName && !parameterDefinitions.some((p) => p.name === pName && p.in === 'path')) {
+        parameterDefinitions.push({
+          name: pName,
+          in: 'path',
+          type: 'string',
+          required: true,
+          description: `Path parameter: ${pName}`,
+        });
+        parameterMappings.push({
+          clientName: pName,
+          clientIn: 'path',
+          providerName: pName,
+          providerIn: 'path',
+          isStatic: false,
+          required: true,
+        });
+      }
+    }
 
     // Analyze Query Parameters
     const sampleQueryParams: Record<string, any> = { ...curl.queryParams };
@@ -312,7 +335,7 @@ export class UniversalRequestAnalyzer {
         } catch {
           sampleBody = curl.body;
         }
-      } else if (curl.bodyType === 'form-urlencoded') {
+      } else if (curl.bodyType === 'form-urlencoded' || curl.bodyType === 'multipart') {
         const usp = new URLSearchParams(curl.body);
         const formObj: Record<string, string> = {};
         usp.forEach((val, key) => {
@@ -327,7 +350,7 @@ export class UniversalRequestAnalyzer {
             required: isSearch,
             defaultValue: isSearch ? undefined : (hasVal ? val : undefined),
             sampleValue: val,
-            description: `Form parameter: ${key}`,
+            description: `${curl.bodyType === 'multipart' ? 'Multipart' : 'Form'} parameter: ${key}`,
           });
 
           parameterMappings.push({
@@ -389,6 +412,7 @@ export class UniversalRequestAnalyzer {
       type: (p.type as ParameterDataType) || 'string',
       required: p.required,
       description: p.description,
+      sampleValue: p.sampleValue,
     }));
 
     const parameterMappings: ParameterMapping[] = endpoint.parameters.map((p) => ({
@@ -397,7 +421,15 @@ export class UniversalRequestAnalyzer {
       providerName: p.name,
       providerIn: p.in as ParameterLocation,
       required: p.required,
+      defaultValue: p.sampleValue,
     }));
+
+    const sampleQueryParams: Record<string, any> = {};
+    for (const p of endpoint.parameters) {
+      if (p.in === 'query' && p.sampleValue !== undefined) {
+        sampleQueryParams[p.name] = p.sampleValue;
+      }
+    }
 
     let authConfig: ProviderAuthConfig = { type: 'none' };
     const secKey = Object.keys(parsed.securitySchemes)[0];
@@ -424,6 +456,7 @@ export class UniversalRequestAnalyzer {
       parameterDefinitions,
       parameterMappings,
       authConfig,
+      sampleQueryParams: Object.keys(sampleQueryParams).length > 0 ? sampleQueryParams : undefined,
       sampleBody: endpoint.sampleBody,
       cachePolicy: {
         enabled: true,
@@ -443,10 +476,38 @@ export class UniversalRequestAnalyzer {
       url: 'https://api.example.com',
       headers: {},
       queryParams: {},
-      bodyType: 'none',
+      bodyType: 'none' as const,
     };
 
-    const curlString = `curl -X ${endpoint.method} "${endpoint.url}"`;
-    return this.analyzeParsedCurl(parseCurlCommand(curlString));
+    const rawUrl = endpoint.url.startsWith('http') ? endpoint.url : `https://${endpoint.url}`;
+    let origin = rawUrl;
+    let pathname = '/';
+    const mergedQuery: Record<string, string> = { ...(endpoint.queryParams || {}) };
+    try {
+      const u = new URL(rawUrl);
+      origin = u.origin;
+      pathname = u.pathname || '/';
+      u.searchParams.forEach((v, k) => {
+        if (!(k in mergedQuery)) mergedQuery[k] = v;
+      });
+    } catch {}
+
+    const syntheticCurl: ParsedCurl = {
+      method: endpoint.method || 'GET',
+      url: rawUrl,
+      origin,
+      pathname,
+      queryParams: mergedQuery,
+      headers: endpoint.headers || {},
+      body: endpoint.body,
+      bodyType: endpoint.bodyType === 'raw' ? 'text' : (endpoint.bodyType || 'none'),
+    };
+    const result = this.analyzeParsedCurl(syntheticCurl);
+    if (endpoint.name) {
+      result.name = endpoint.name;
+      result.slug = generateSlug(endpoint.name);
+      result.gatewayPath = `/${result.slug}`;
+    }
+    return result;
   }
 }

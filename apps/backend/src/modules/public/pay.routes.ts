@@ -20,6 +20,9 @@ router.get('/config', async (_req, res, next) => {
     return sendSuccess(res, {
       razorpayMeUrl: rzpCfg.razorpayMeUrl,
       hasRazorpayApi: Boolean(rzpCfg.keyId && rzpCfg.keySecret),
+      razorpayKeyId: rzpCfg.keyId && rzpCfg.keySecret ? rzpCfg.keyId : undefined,
+      hasCashfreeApi: Boolean(rzpCfg.cashfreeAppId && rzpCfg.cashfreeSecretKey),
+      cashfreeEnv: rzpCfg.cashfreeEnv,
       hasUpiVpa: Boolean(rzpCfg.upiVpa),
       upiPayeeName: rzpCfg.upiPayeeName,
       telegramBotUrl: 'https://t.me/Apimanagerarjunbot?start=topup',
@@ -88,7 +91,8 @@ router.post('/orders', async (req, res, next) => {
       'public_checkout'
     );
 
-    const estimatedCredits = costPerHit ? Math.floor(parsedAmount / costPerHit) : undefined;
+    const rzpCfg = await SettingsService.getRazorpayConfig();
+    const estimatedCredits = costPerHit ? Math.floor(parsedAmount / costPerHit) : Math.floor(parsedAmount);
     return sendSuccess(
       res,
       {
@@ -99,6 +103,11 @@ router.post('/orders', async (req, res, next) => {
         provider: order.provider,
         paymentLinkUrl: order.paymentLinkUrl,
         upiUri: order.upiUri,
+        razorpayKeyId: order.razorpayOrderId ? rzpCfg.keyId : undefined,
+        razorpayOrderId: order.razorpayOrderId,
+        cashfreeOrderId: order.cashfreeOrderId,
+        cashfreePaymentSessionId: order.cashfreePaymentSessionId,
+        cashfreeEnv: order.cashfreePaymentSessionId ? rzpCfg.cashfreeEnv : undefined,
         customerUsername: order.customerUsername,
         purpose: order.purpose,
         costPerHit,
@@ -126,18 +135,21 @@ router.get('/orders/:orderId', async (req, res, next) => {
     }
 
     let walletBalance: number | undefined;
+    let credits: number | undefined;
     let creditsGranted: number | undefined;
     if (order.status === 'paid') {
       const [cust, tx] = await Promise.all([
-        order.customerId ? Customer.findById(order.customerId).select('walletBalance username').lean() : null,
+        order.customerId ? Customer.findById(order.customerId).select('walletBalance credits username').lean() : null,
         WalletTransaction.findOne({ referenceId: order.providerPaymentId || order.orderId }).sort({ createdAt: -1 }).lean(),
       ]);
       walletBalance = cust?.walletBalance;
+      credits = (cust as any)?.credits ?? (walletBalance !== undefined ? Math.floor(walletBalance) : undefined);
       creditsGranted =
         tx?.creditsGranted ||
-        (order.metadata?.costPerHit ? Math.floor(order.amount / Number(order.metadata.costPerHit)) : undefined);
+        (order.metadata?.costPerHit ? Math.floor(order.amount / Number(order.metadata.costPerHit)) : Math.floor(order.amount));
     }
 
+    const rzpCfg = await SettingsService.getRazorpayConfig();
     return sendSuccess(res, {
       orderId: order.orderId,
       amount: order.amount,
@@ -146,6 +158,11 @@ router.get('/orders/:orderId', async (req, res, next) => {
       provider: order.provider,
       paymentLinkUrl: order.paymentLinkUrl,
       upiUri: order.upiUri,
+      razorpayKeyId: order.razorpayOrderId ? rzpCfg.keyId : undefined,
+      razorpayOrderId: order.razorpayOrderId,
+      cashfreeOrderId: order.cashfreeOrderId,
+      cashfreePaymentSessionId: order.cashfreePaymentSessionId,
+      cashfreeEnv: order.cashfreePaymentSessionId ? rzpCfg.cashfreeEnv : undefined,
       utr: order.utr,
       submittedUtr: order.metadata?.utr,
       providerPaymentId: order.providerPaymentId,
@@ -154,6 +171,7 @@ router.get('/orders/:orderId', async (req, res, next) => {
       purpose: order.purpose,
       costPerHit: order.metadata?.costPerHit,
       creditsGranted,
+      credits,
       walletBalance,
       createdAt: order.createdAt,
       paidAt: order.paidAt,
@@ -166,8 +184,20 @@ router.get('/orders/:orderId', async (req, res, next) => {
 router.post('/orders/:orderId/verify', async (req, res, next) => {
   try {
     const orderId = String(req.params.orderId || '').trim();
-    const ref = typeof req.body?.utr === 'string' ? req.body.utr : typeof req.body?.reference === 'string' ? req.body.reference : '';
-    const result = await PaymentVerificationService.verifyOrderInstant(orderId, ref || undefined);
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body || {};
+
+    let result;
+    if (razorpay_payment_id && razorpay_order_id && razorpay_signature) {
+      result = await PaymentVerificationService.verifyRazorpayCheckoutSignature({
+        orderId,
+        razorpayOrderId: String(razorpay_order_id),
+        razorpayPaymentId: String(razorpay_payment_id),
+        razorpaySignature: String(razorpay_signature),
+      });
+    } else {
+      const ref = typeof req.body?.utr === 'string' ? req.body.utr : typeof req.body?.reference === 'string' ? req.body.reference : '';
+      result = await PaymentVerificationService.verifyOrderInstant(orderId, ref || undefined);
+    }
     return sendSuccess(
       res,
       {

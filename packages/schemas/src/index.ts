@@ -103,6 +103,94 @@ export const ExtendCustomerValiditySchema = z.object({
   additionalDays: z.number().int().min(1).max(3650),
 });
 
+const HTTP_METHOD_VALUES = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'] as const;
+const BODY_TYPE_VALUES = ['none', 'json', 'form-urlencoded', 'multipart', 'text', 'xml', 'raw', 'binary', 'graphql'] as const;
+
+const normalizeMethodInput = (val: unknown) => {
+  const upper = String(val ?? 'GET').trim().toUpperCase();
+  return (HTTP_METHOD_VALUES as readonly string[]).includes(upper) ? upper : 'GET';
+};
+
+const normalizeParamLocation = (val: unknown) => {
+  const lower = String(val ?? 'query').trim().toLowerCase();
+  if (lower === 'formdata' || lower === 'form') return 'body';
+  if (lower === 'cookie') return 'header';
+  if (['query', 'header', 'path', 'body'].includes(lower)) return lower;
+  return 'query';
+};
+
+const normalizeParamType = (val: unknown) => {
+  const lower = String(val ?? 'string').trim().toLowerCase();
+  if (['int', 'int32', 'int64', 'float', 'double', 'integer', 'number'].includes(lower)) return 'number';
+  if (['bool', 'boolean'].includes(lower)) return 'boolean';
+  if (['arr', 'array', 'list'].includes(lower)) return 'array';
+  if (['obj', 'object', 'record', 'map'].includes(lower)) return 'object';
+  if (['file', 'binary'].includes(lower)) return 'file';
+  if (['string', 'any'].includes(lower)) return lower;
+  return 'string';
+};
+
+const normalizeBodyType = (val: unknown) => {
+  const lower = String(val ?? 'none').trim().toLowerCase();
+  if (!lower || lower === 'none') return 'none';
+  if (lower.includes('json')) return 'json';
+  if (lower.includes('urlencoded') || lower === 'form') return 'form-urlencoded';
+  if (lower.includes('multipart') || lower.includes('form-data')) return 'multipart';
+  if (lower.includes('xml')) return 'xml';
+  if (lower.includes('graphql')) return 'graphql';
+  if (lower.includes('binary') || lower.includes('octet')) return 'binary';
+  if (lower.includes('text') || lower === 'plain') return 'text';
+  if (lower === 'raw') return 'raw';
+  return (BODY_TYPE_VALUES as readonly string[]).includes(lower) ? lower : 'raw';
+};
+
+const normalizeAuthType = (val: unknown) => {
+  const lower = String(val ?? 'none').trim().toLowerCase();
+  if (!lower || lower === 'none') return 'none';
+  if (lower === 'bearer' || lower === 'bearer_token') return 'bearer_token';
+  if (lower === 'basic' || lower === 'basic_auth') return 'basic_auth';
+  if (lower === 'apikey' || lower === 'api_key_query') return 'api_key_query';
+  if (lower === 'api_key_header') return 'api_key_header';
+  if (lower === 'custom_header') return 'custom_header';
+  return 'none';
+};
+
+export const ParameterDefinitionSchema = z.object({
+  name: z.string().min(1),
+  in: z.preprocess(normalizeParamLocation, z.enum(['query', 'header', 'path', 'body'])),
+  type: z.preprocess(normalizeParamType, z.enum(['string', 'number', 'integer', 'boolean', 'array', 'object', 'file', 'any']).default('string')),
+  required: z.boolean().default(false),
+  defaultValue: z.unknown().optional(),
+  description: z.string().optional(),
+  sampleValue: z.unknown().optional(),
+});
+
+export const ParameterMappingSchema = z.object({
+  clientName: z.string().min(1),
+  clientIn: z.preprocess(normalizeParamLocation, z.enum(['query', 'header', 'path', 'body'])),
+  providerName: z.string().min(1),
+  providerIn: z.preprocess(normalizeParamLocation, z.enum(['query', 'header', 'path', 'body'])),
+  isStatic: z.boolean().default(false).optional(),
+  staticValue: z.unknown().optional(),
+  isProviderCredential: z.boolean().default(false).optional(),
+  required: z.boolean().default(false).optional(),
+  defaultValue: z.unknown().optional(),
+  transform: z.preprocess(
+    (v) => (['none', 'trim', 'lowercase', 'uppercase'].includes(String(v || 'none').toLowerCase()) ? String(v || 'none').toLowerCase() : 'none'),
+    z.enum(['none', 'trim', 'lowercase', 'uppercase']).default('none').optional()
+  ),
+});
+
+export const ProviderAuthConfigSchema = z.object({
+  type: z.preprocess(normalizeAuthType, z.enum(['none', 'api_key_query', 'api_key_header', 'bearer_token', 'basic_auth', 'custom_header']).default('none')),
+  paramName: z.string().optional(),
+  credentialValue: z.string().optional(), // Raw value from admin UI to be encrypted
+  encryptedCredential: z.string().optional(),
+  credentialPrefix: z.string().optional(),
+  headerFormat: z.string().optional(),
+  basicUsername: z.string().optional(),
+});
+
 export const CreateApiCatalogSchema = z.object({
   name: z.string().min(2).max(100),
   slug: z
@@ -123,7 +211,7 @@ export const CreateApiCatalogSchema = z.object({
     .regex(/^https?:\/\//, 'Upstream must be a valid HTTP or HTTPS URL'),
   upstreamPath: z.string().default(''),
   allowedMethods: z
-    .array(z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']))
+    .array(z.preprocess(normalizeMethodInput, z.enum(HTTP_METHOD_VALUES)))
     .min(1),
   requestSchema: z.record(z.unknown()).optional(),
   responseSchema: z.record(z.unknown()).optional(),
@@ -148,6 +236,13 @@ export const CreateApiCatalogSchema = z.object({
   status: z.enum(['active', 'disabled', 'maintenance']).default('active'),
   allowedPlans: z.array(z.string()).default(['*']),
   pricePerCall: z.number().min(0).default(0).optional(),
+  requireLiveTest: z.boolean().optional(),
+  validationReport: z.record(z.unknown()).optional(),
+  authConfig: ProviderAuthConfigSchema.optional(),
+  parameterDefinitions: z.array(ParameterDefinitionSchema).optional(),
+  parameterMappings: z.array(ParameterMappingSchema).optional(),
+  requestBodyType: z.preprocess(normalizeBodyType, z.enum(BODY_TYPE_VALUES).optional()),
+  responseEnvelope: z.enum(['preserve', 'wrap', 'header_only']).optional(),
   backupUpstreams: z
     .array(
       z.object({
@@ -330,53 +425,24 @@ export const UpdateHostingDeploymentSchema = z.object({
 
 export const AnalyzeApiInputSchema = z.object({
   rawInput: z.string().min(1, 'Please provide a cURL command, URL, OpenAPI JSON, or Postman JSON'),
-  inputType: z.enum(['curl', 'openapi', 'postman', 'url', 'auto']).default('auto'),
+  inputType: z.preprocess(
+    (v) => (['curl', 'openapi', 'postman', 'url', 'auto'].includes(String(v || 'auto').toLowerCase()) ? String(v || 'auto').toLowerCase() : 'auto'),
+    z.enum(['curl', 'openapi', 'postman', 'url', 'auto']).default('auto')
+  ),
   sampleRequest: z.record(z.unknown()).optional(),
-});
-
-export const ParameterDefinitionSchema = z.object({
-  name: z.string().min(1),
-  in: z.enum(['query', 'header', 'path', 'body']),
-  type: z.enum(['string', 'number', 'boolean', 'array', 'object']).default('string'),
-  required: z.boolean().default(false),
-  defaultValue: z.unknown().optional(),
-  description: z.string().optional(),
-  sampleValue: z.unknown().optional(),
-});
-
-export const ParameterMappingSchema = z.object({
-  clientName: z.string().min(1),
-  clientIn: z.enum(['query', 'header', 'path', 'body']),
-  providerName: z.string().min(1),
-  providerIn: z.enum(['query', 'header', 'path', 'body']),
-  isStatic: z.boolean().default(false).optional(),
-  staticValue: z.unknown().optional(),
-  isProviderCredential: z.boolean().default(false).optional(),
-  required: z.boolean().default(false).optional(),
-  defaultValue: z.unknown().optional(),
-  transform: z.enum(['none', 'trim', 'lowercase', 'uppercase']).default('none').optional(),
-});
-
-export const ProviderAuthConfigSchema = z.object({
-  type: z.enum(['none', 'api_key_query', 'api_key_header', 'bearer_token', 'basic_auth', 'custom_header']).default('none'),
-  paramName: z.string().optional(),
-  credentialValue: z.string().optional(), // Raw value from admin UI to be encrypted
-  encryptedCredential: z.string().optional(),
-  credentialPrefix: z.string().optional(),
-  headerFormat: z.string().optional(),
-  basicUsername: z.string().optional(),
 });
 
 export const ValidateApiInputSchema = z.object({
   name: z.string().min(1).default('Sample API'),
   upstreamBaseUrl: z.string().url(),
   upstreamPath: z.string().default(''),
-  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']).default('GET'),
+  method: z.preprocess(normalizeMethodInput, z.enum(HTTP_METHOD_VALUES).default('GET')),
   authConfig: ProviderAuthConfigSchema.optional(),
   parameterMappings: z.array(ParameterMappingSchema).default([]),
-  requestBodyType: z.enum(['none', 'json', 'form-urlencoded', 'multipart', 'text', 'xml']).default('none').optional(),
+  requestBodyType: z.preprocess(normalizeBodyType, z.enum(BODY_TYPE_VALUES).default('none').optional()),
   sampleBody: z.unknown().optional(),
   sampleQueryParams: z.record(z.unknown()).optional(),
+  samplePathParams: z.record(z.unknown()).optional(),
   sampleHeaders: z.record(z.string()).optional(),
   timeoutMs: z.number().int().min(500).max(60000).default(15000),
 });
@@ -390,11 +456,11 @@ export const PublishImportedApiSchema = z.object({
   gatewayPath: z.string().regex(/^\/[a-zA-Z0-9_\-\/]+$/, 'Must start with /'),
   upstreamBaseUrl: z.string().url(),
   upstreamPath: z.string().default(''),
-  allowedMethods: z.array(z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'])).min(1),
+  allowedMethods: z.array(z.preprocess(normalizeMethodInput, z.enum(HTTP_METHOD_VALUES))).min(1),
   authConfig: ProviderAuthConfigSchema.optional(),
   parameterDefinitions: z.array(ParameterDefinitionSchema).default([]),
   parameterMappings: z.array(ParameterMappingSchema).default([]),
-  requestBodyType: z.enum(['none', 'json', 'form-urlencoded', 'multipart', 'text', 'xml']).default('none'),
+  requestBodyType: z.preprocess(normalizeBodyType, z.enum(BODY_TYPE_VALUES).default('none')),
   responseEnvelope: z.enum(['preserve', 'wrap', 'header_only']).default('preserve'),
   cachePolicy: z.object({
     enabled: z.boolean().default(true),
@@ -407,6 +473,9 @@ export const PublishImportedApiSchema = z.object({
   sampleRequest: z.unknown().optional(),
   sampleResponse: z.unknown().optional(),
   allowedPlans: z.array(z.string()).default(['*']),
+  pricePerCall: z.number().min(0).default(0).optional(),
+  requireLiveTest: z.boolean().optional(),
+  validationReport: z.record(z.unknown()).optional(),
 });
 
 export const UpdateDeveloperProfileSchema = z.object({
